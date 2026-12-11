@@ -159,15 +159,27 @@ fn locale_windows_fonts(language: &str) -> &'static [&'static str] {
 
 /// 字体列表是 random / ua-match 模式（内核按白名单过滤）时，按环境语言补上该语言 Windows 的默认字体。
 /// 只对 Windows 身份生效；system 模式不过滤，不需要补。
+/// Windows 字体主家族名 → 同一字体文件的旧式家族名（宿主机没装的照样不会出现，这里只负责"允许暴露"）
+const WINDOWS_FONT_ALIASES: &[(&str, &[&str])] = &[
+    ("Segoe UI", &["Segoe UI Light", "Segoe UI Semilight", "Segoe UI Semibold", "Segoe UI Black"]),
+    ("Leelawadee UI", &["Leelawadee UI Semilight", "Leelawadee"]),
+    ("Nirmala UI", &["Nirmala UI Semilight"]),
+    ("Malgun Gothic", &["Malgun Gothic Semilight"]),
+    ("MS Gothic", &["MS UI Gothic", "MS PGothic"]),
+    ("Yu Gothic", &["Yu Gothic UI", "Yu Gothic Light", "Yu Gothic Medium", "Yu Gothic UI Light", "Yu Gothic UI Semibold", "Yu Gothic UI Semilight"]),
+    ("Franklin Gothic Medium", &["Franklin Gothic"]),
+    ("Sitka Text", &["Sitka Small", "Sitka Subheading", "Sitka Heading", "Sitka Display", "Sitka Banner"]),
+    ("Microsoft YaHei", &["Microsoft YaHei Light", "Microsoft YaHei UI Light"]),
+    ("Microsoft JhengHei", &["Microsoft JhengHei Light", "Microsoft JhengHei UI Light"]),
+    ("DengXian", &["DengXian Light"]),
+];
+
 fn with_locale_fonts(font_list: Option<Value>, language: Option<&str>, system: Option<&str>) -> Option<Value> {
     let mut font_list = font_list?;
     if matches!(system, Some("macOS") | Some("Linux")) {
         return Some(font_list);
     }
     let extra = locale_windows_fonts(language.unwrap_or_default());
-    if extra.is_empty() {
-        return Some(font_list);
-    }
     let Some(obj) = font_list.as_object_mut() else {
         return Some(font_list);
     };
@@ -175,12 +187,25 @@ fn with_locale_fonts(font_list: Option<Value>, language: Option<&str>, system: O
         return Some(font_list);
     }
     if let Some(Value::Array(fonts)) = obj.get_mut("fonts") {
-        for font in extra {
+        let push_missing = |fonts: &mut Vec<Value>, font: &str| {
             let exists = fonts
                 .iter()
                 .any(|f| f.as_str().is_some_and(|name| name.eq_ignore_ascii_case(font)));
             if !exists {
-                fonts.push(Value::String((*font).to_string()));
+                fonts.push(Value::String(font.to_string()));
+            }
+        };
+        for font in extra {
+            push_missing(fonts, font);
+        }
+        // 真实 Windows 上同一个字体文件还能用旧式（GDI）家族名查到，例如 Segoe UI 的 "Segoe UI Light"。
+        // 白名单只放了主家族名时，这些名字查不到，Fingerprint 等按名字探测的字体列表就会少得不自然。
+        let listed: Vec<String> = fonts.iter().filter_map(|f| f.as_str().map(str::to_ascii_lowercase)).collect();
+        for (family, aliases) in WINDOWS_FONT_ALIASES {
+            if listed.iter().any(|name| name == &family.to_ascii_lowercase()) {
+                for alias in *aliases {
+                    push_missing(fonts, alias);
+                }
             }
         }
     }

@@ -145,7 +145,9 @@ export function generateRandomFingerprintSettings(
     webglRenderer: hardware.renderer,
     webgpu: randomChoice<'webgl-match' | 'real' | 'disable'>(['webgl-match', 'disable']),
     canvas: generateFingerprintMode(),
-    audioContext: generateFingerprintMode(),
+    // 音频指纹默认用真实值：加噪后的结果不落在真机常见值集合里，Fingerprint 会把它当成指纹浏览器特征；
+    // 音频指纹本身区分度很低（同系统同架构基本一样），用真实值更像普通用户
+    audioContext: 'system',
     speechVoices: generateFingerprintMode(),
     doNotTrack: randomChoice([true, false]),
     clientRects: generateFingerprintMode(),
