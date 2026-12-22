@@ -76,7 +76,7 @@ impl McpManager {
         let server_config = McpServerRuntimeConfig {
             port: runtime.port,
             access: config,
-            read_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            read_slots: Arc::new(tokio::sync::Semaphore::new(crate::mcp::config::READ_SLOTS)),
         };
         let health_url = format!("http://127.0.0.1:{}/health", server_config.port);
 

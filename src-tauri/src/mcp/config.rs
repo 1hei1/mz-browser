@@ -4,6 +4,10 @@ use tauri::AppHandle;
 use crate::infrastructure::persistence::tauri_store::{get_store_key_checked, keys, set_store_key};
 
 pub const DEFAULT_MCP_PORT: i32 = 37110;
+/// 同时进行的浏览器读 / 操作数（所有环境合计）。满了会排队等一会儿，不直接报错。
+pub const READ_SLOTS: usize = 8;
+/// 排队等空位的最长时间
+pub const READ_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -204,7 +208,9 @@ fn apply_overrides(config: &mut McpConfig, overrides: &crate::core::headless::Mc
     config.act_tools_enabled = overrides.act;
     config.full_page_access_enabled = overrides.full;
     config.manage_tools_enabled = overrides.manage;
-    config.allow_all_environments = overrides.all_environments;
+    // Fork 修改：保存了授权列表时默认只授权列表里的环境（之前无界面模式一律全部授权，白名单失效）
+    config.allow_all_environments =
+        overrides.all_environments.unwrap_or(config.allowed_environment_uuids.is_empty());
     if let Some(token) = &overrides.token {
         config.access_token = token.clone();
     }
@@ -303,6 +309,29 @@ mod tests {
         config.validate().unwrap();
         let stored = serde_json::to_value(&config).unwrap();
         assert!(stored.get("allowAllEnvironments").is_none());
+    }
+
+    #[test]
+    fn headless_mode_respects_a_saved_whitelist_unless_told_otherwise() {
+        let allowed = "86b388b5-bc92-c28f-020f-883237b32637";
+        let other = "0eb37a2e-0000-4000-8000-000000000000";
+        let mut config = McpConfig::default();
+        config.allowed_environment_uuids = vec![allowed.into()];
+        apply_overrides(&mut config, &crate::core::headless::McpOverrides::from_values(None, None, None));
+        assert!(!config.allow_all_environments);
+        assert!(config.authorizes_environment(allowed));
+        assert!(!config.authorizes_environment(other));
+        // 显式 MZ_MCP_ALL_ENVIRONMENTS=1 仍然可以全部授权
+        apply_overrides(&mut config, &crate::core::headless::McpOverrides::from_values(None, Some("1".into()), None));
+        assert!(config.authorizes_environment(other));
+        // 列表为空时沿用以前的行为：全部授权
+        let mut empty = McpConfig::default();
+        apply_overrides(&mut empty, &crate::core::headless::McpOverrides::from_values(None, None, None));
+        assert!(empty.authorizes_environment(other));
+        // 显式 0：只用列表（空列表就是都不授权）
+        let mut none = McpConfig::default();
+        apply_overrides(&mut none, &crate::core::headless::McpOverrides::from_values(None, Some("0".into()), None));
+        assert!(!none.authorizes_environment(other));
     }
 
     #[test]

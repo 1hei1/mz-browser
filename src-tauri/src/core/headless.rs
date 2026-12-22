@@ -4,8 +4,8 @@
 //! - MCP 由环境变量配置并随软件启动，连接信息写到 `<config_dir>/mcp-connection.json`（0600），
 //!   本机 agent 读这个文件拿到地址和令牌：
 //!   - `MZ_MCP_TOOLS`：开放的工具层，逗号分隔 `page,act,manage,full`，默认 `page,act,manage`
-//!   - `MZ_MCP_ALL_ENVIRONMENTS`：默认 1，所有环境都可被页面工具访问（无界面时没法逐个授权）；
-//!     0 时只用设置里保存的授权列表
+//!   - `MZ_MCP_ALL_ENVIRONMENTS`：不设置时，设置里保存的授权列表（`allowedEnvironmentUuids`）
+//!     不为空就只授权列表里的环境，为空才所有环境都可被页面工具访问；1 强制所有环境，0 强制只用列表
 //!   - `MZ_MCP_TOKEN`：64 位十六进制，固定令牌；不设置时沿用/生成保存的令牌
 
 /// 环境变量取值是否为"真"。
@@ -23,7 +23,8 @@ pub struct McpOverrides {
     pub act: bool,
     pub manage: bool,
     pub full: bool,
-    pub all_environments: bool,
+    /// `None` 表示没设置：由保存的授权列表决定（列表为空才是全部环境）
+    pub all_environments: Option<bool>,
     pub token: Option<String>,
 }
 
@@ -39,7 +40,7 @@ impl McpOverrides {
             act,
             manage: has("manage"),
             full,
-            all_environments: truthy(all_environments).unwrap_or(true),
+            all_environments: truthy(all_environments),
             token: token
                 .map(|t| t.trim().to_ascii_lowercase())
                 .filter(|t| t.len() == 64 && t.bytes().all(|b| b.is_ascii_hexdigit())),
@@ -90,14 +91,16 @@ mod tests {
     #[test]
     fn default_tools_are_page_act_and_manage_on_all_environments() {
         let o = McpOverrides::from_values(None, None, None);
-        assert!(o.page && o.act && o.manage && !o.full && o.all_environments);
+        assert!(o.page && o.act && o.manage && !o.full);
+        assert_eq!(o.all_environments, None);
         assert_eq!(o.token, None);
     }
 
     #[test]
     fn higher_tiers_pull_in_the_ones_they_need() {
         let o = McpOverrides::from_values(Some("full".into()), Some("0".into()), None);
-        assert!(o.full && o.act && o.page && !o.manage && !o.all_environments);
+        assert!(o.full && o.act && o.page && !o.manage);
+        assert_eq!(o.all_environments, Some(false));
         let o = McpOverrides::from_values(Some(" manage ".into()), None, None);
         assert!(o.manage && !o.page && !o.act);
     }
