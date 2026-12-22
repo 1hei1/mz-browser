@@ -344,6 +344,48 @@ impl PathManager {
         fs::create_dir_all(path).with_context(|| format!("创建目录失败: {}", path.display()))
     }
 
+    /// Fork 新增（Linux / macOS）：数据、配置、日志里有 Cookie、代理密码、MCP 令牌等，
+    /// 目录收紧到 700、其中的文件 600（只有当前用户能读）。只处理这几层，不递归到内核文件。
+    #[cfg(unix)]
+    pub fn harden_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tighten = |path: &Path, private: u32| {
+            if let Ok(meta) = fs::symlink_metadata(path) {
+                if meta.file_type().is_symlink() {
+                    return;
+                }
+                let mode = meta.permissions().mode() & 0o7777;
+                // 只去掉组和其他人的权限，保留属主自己的（含可执行位）
+                let wanted = (mode & 0o700) | (private & 0o700);
+                if mode & 0o077 != 0 {
+                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(wanted));
+                }
+            }
+        };
+        let mut dirs = Vec::new();
+        if let Ok(root) = Self::get_root_dir() {
+            dirs.push(root);
+        }
+        dirs.extend(Self::get_config_dir().ok());
+        dirs.extend(Self::get_data_dir().ok());
+        dirs.extend(Self::get_bootstrap_logs_dir().ok());
+        for dir in dirs {
+            tighten(&dir, 0o700);
+            let Ok(entries) = fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    tighten(&path, 0o600);
+                } else if path.is_dir() {
+                    tighten(&path, 0o700);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn harden_permissions() {}
+
     fn environment_root(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
         let Some(value) = value else { return Ok(None) };
         let path = PathBuf::from(value);

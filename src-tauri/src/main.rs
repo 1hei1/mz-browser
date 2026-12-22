@@ -33,6 +33,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     disable_env_var();
 
+    // Fork 新增：数据 / 配置 / 日志目录只让当前用户访问（Linux / macOS）
+    mz_browser_lib::core::paths::PathManager::harden_permissions();
+
     // 初始化日志系统（兜底目录，Tauri 启动后会在 setup 中按 store 设置重新初始化）
     logger::init_logging(logger::bootstrap_log_dir());
 

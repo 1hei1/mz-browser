@@ -24,11 +24,41 @@ const THIRD_PARTY_PREFIXES: &[&str] = &[
     "keyring",
 ];
 
+/// Fork 新增：单个日志文件超过这个大小就轮转（`x.log` → `x.log.1` …），最多保留 [KEEP_ROTATED] 份旧文件。
+pub const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+pub const KEEP_ROTATED: usize = 5;
+
 pub struct MultiFileLogger {
     pub log_dir: PathBuf,
     pub max_level: LevelFilter,
-    /// file_stem -> File，按需打开并缓存
-    files: Mutex<HashMap<String, std::fs::File>>,
+    /// file_stem -> (File, 当前大小)，按需打开并缓存
+    files: Mutex<HashMap<String, (std::fs::File, u64)>>,
+}
+
+/// 只有当前用户可读写（Linux / macOS）
+fn open_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// `x.log.4` → `x.log.5`、…、`x.log` → `x.log.1`，最旧的删掉。
+pub fn rotate_files(dir: &std::path::Path, file_stem: &str, keep: usize) {
+    let name = |index: usize| {
+        if index == 0 { dir.join(format!("{file_stem}.log")) } else { dir.join(format!("{file_stem}.log.{index}")) }
+    };
+    let _ = std::fs::remove_file(name(keep));
+    for index in (0..keep).rev() {
+        let from = name(index);
+        if from.exists() {
+            let _ = std::fs::rename(&from, name(index + 1));
+        }
+    }
 }
 
 impl MultiFileLogger {
@@ -63,20 +93,29 @@ impl MultiFileLogger {
             Ok(g) => g,
             Err(_) => return,
         };
-        let file = match guard.get_mut(file_stem) {
-            Some(f) => f,
-            None => {
-                let path = self.log_dir.join(format!("{}.log", file_stem));
-                match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-                    Ok(f) => {
-                        guard.insert(file_stem.to_string(), f);
-                        guard.get_mut(file_stem).unwrap()
-                    }
-                    Err(_) => return,
-                }
+        let path = self.log_dir.join(format!("{}.log", file_stem));
+        let full = guard.get(file_stem).is_some_and(|(_, size)| *size + line.len() as u64 > MAX_LOG_BYTES);
+        if full {
+            guard.remove(file_stem);
+            rotate_files(&self.log_dir, file_stem, KEEP_ROTATED);
+        }
+        if !guard.contains_key(file_stem) {
+            let Ok(file) = open_log(&path) else { return };
+            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+            if size + line.len() as u64 > MAX_LOG_BYTES {
+                // 启动时已有的大文件先轮转
+                drop(file);
+                rotate_files(&self.log_dir, file_stem, KEEP_ROTATED);
+                let Ok(file) = open_log(&path) else { return };
+                guard.insert(file_stem.to_string(), (file, 0));
+            } else {
+                guard.insert(file_stem.to_string(), (file, size));
             }
-        };
-        let _ = file.write_all(line.as_bytes());
+        }
+        let Some((file, size)) = guard.get_mut(file_stem) else { return };
+        if file.write_all(line.as_bytes()).is_ok() {
+            *size += line.len() as u64;
+        }
         let _ = file.flush();
     }
 }
@@ -99,9 +138,30 @@ impl Log for MultiFileLogger {
 
     fn flush(&self) {
         if let Ok(mut guard) = self.files.lock() {
-            for f in guard.values_mut() {
+            for (f, _) in guard.values_mut() {
                 let _ = f.flush();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_keeps_a_bounded_number_of_old_files() {
+        let dir = std::env::temp_dir().join(format!("mz-log-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for round in 0..8 {
+            std::fs::write(dir.join("app.log"), format!("round {round}")).unwrap();
+            rotate_files(&dir, "app", 3);
+        }
+        assert!(!dir.join("app.log").exists());
+        assert_eq!(std::fs::read_to_string(dir.join("app.log.1")).unwrap(), "round 7");
+        assert_eq!(std::fs::read_to_string(dir.join("app.log.3")).unwrap(), "round 5");
+        assert!(!dir.join("app.log.4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
