@@ -70,7 +70,7 @@ pub struct NavigateInput {
     pub page_id: String,
     /// Full http(s) URL.
     pub url: String,
-    /// When to return: "load" (default, waits up to 15 s after the page responds), "domcontentloaded" or "none".
+    /// When to return: "load" (default, waits up to 15 s after the page responds), "domcontentloaded" or "none". "none" returns as soon as the navigation has started, without waiting for the server (`navigationPending: true`, `requestedUrl`; downloads, network errors and HTTP auth prompts that come later are not reported, check with mz_browser_tabs / mz_browser_snapshot).
     #[serde(default)]
     pub wait: Option<String>,
 }
@@ -81,7 +81,7 @@ pub struct OpenTabInput {
     pub env_uuid: String,
     /// Full http(s) URL.
     pub url: String,
-    /// When to return: "load" (default), "domcontentloaded" or "none".
+    /// When to return: "load" (default), "domcontentloaded" or "none". "none" returns as soon as the navigation has started, without waiting for the server (`navigationPending: true`, `requestedUrl`; downloads, network errors and HTTP auth prompts that come later are not reported, check with mz_browser_tabs / mz_browser_snapshot).
     #[serde(default)]
     pub wait: Option<String>,
 }

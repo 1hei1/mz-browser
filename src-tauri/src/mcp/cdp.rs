@@ -420,6 +420,12 @@ pub fn outline(
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Fork 新增：[`CdpConnection::send_until_event`] 的结果
+pub enum CommandOrEvent {
+    Reply(Value),
+    Event(Value),
+}
+
 /// One short-lived browser-level CDP connection. Requests are strictly sequential.
 pub struct CdpConnection {
     socket: Socket,
@@ -638,6 +644,50 @@ impl CdpConnection {
                     }
                     Some(_) => {} // stale reply of an earlier timed-out request
                     None => self.on_event(value).await?,
+                }
+            }
+        };
+        tokio::time::timeout(limit, wait)
+            .await
+            .map_err(|_| McpToolError::upstream(format!("{}: {method_name}", code::COMMAND_TIMEOUT)))?
+    }
+
+    /// Fork 新增：发命令，等它的回复或 `pick` 选中的事件，先到哪个返回哪个（`wait: "none"` 的导航用：
+    /// 导航开始了就返回，不等服务器响应）。回复晚到时按过期回复忽略。
+    pub async fn send_until_event(
+        &mut self,
+        method: &str,
+        params: Value,
+        session_id: &str,
+        limit: Duration,
+        pick: impl Fn(&Value) -> bool,
+    ) -> Result<CommandOrEvent, McpToolError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let message = json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
+        self.socket
+            .send(Message::text(message.to_string()))
+            .await
+            .map_err(|_| err(code::SEND_FAILED))?;
+        let method_name = method.to_string();
+        let wait = async {
+            loop {
+                let value = self.next_message().await?;
+                match value.get("id").and_then(Value::as_u64) {
+                    Some(reply) if reply == id => {
+                        return match value.get("error") {
+                            Some(error) => Err(command_error(&method_name, error)),
+                            None => Ok(CommandOrEvent::Reply(value.get("result").cloned().unwrap_or(Value::Null))),
+                        };
+                    }
+                    Some(_) => {}
+                    None => {
+                        let hit = value.get("sessionId").and_then(Value::as_str) == Some(session_id) && pick(&value);
+                        self.on_event(value.clone()).await?;
+                        if hit {
+                            return Ok(CommandOrEvent::Event(value));
+                        }
+                    }
                 }
             }
         };
