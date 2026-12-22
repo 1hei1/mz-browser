@@ -31,6 +31,9 @@ pub const KEEP_ROTATED: usize = 5;
 pub struct MultiFileLogger {
     pub log_dir: PathBuf,
     pub max_level: LevelFilter,
+    /// 单个文件的大小上限和保留的旧文件数（默认 [MAX_LOG_BYTES] / [KEEP_ROTATED]）
+    max_bytes: u64,
+    keep: usize,
     /// file_stem -> (File, 当前大小)，按需打开并缓存
     files: Mutex<HashMap<String, (std::fs::File, u64)>>,
 }
@@ -63,9 +66,16 @@ pub fn rotate_files(dir: &std::path::Path, file_stem: &str, keep: usize) {
 
 impl MultiFileLogger {
     pub fn new(log_dir: PathBuf, max_level: LevelFilter) -> Self {
+        Self::with_limits(log_dir, max_level, MAX_LOG_BYTES, KEEP_ROTATED)
+    }
+
+    /// Fork 新增：自定义轮转阈值（测试用）
+    pub fn with_limits(log_dir: PathBuf, max_level: LevelFilter, max_bytes: u64, keep: usize) -> Self {
         Self {
             log_dir,
             max_level,
+            max_bytes,
+            keep,
             files: Mutex::new(HashMap::new()),
         }
     }
@@ -94,18 +104,18 @@ impl MultiFileLogger {
             Err(_) => return,
         };
         let path = self.log_dir.join(format!("{}.log", file_stem));
-        let full = guard.get(file_stem).is_some_and(|(_, size)| *size + line.len() as u64 > MAX_LOG_BYTES);
+        let full = guard.get(file_stem).is_some_and(|(_, size)| *size + line.len() as u64 > self.max_bytes);
         if full {
             guard.remove(file_stem);
-            rotate_files(&self.log_dir, file_stem, KEEP_ROTATED);
+            rotate_files(&self.log_dir, file_stem, self.keep);
         }
         if !guard.contains_key(file_stem) {
             let Ok(file) = open_log(&path) else { return };
             let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            if size + line.len() as u64 > MAX_LOG_BYTES {
+            if size + line.len() as u64 > self.max_bytes {
                 // 启动时已有的大文件先轮转
                 drop(file);
-                rotate_files(&self.log_dir, file_stem, KEEP_ROTATED);
+                rotate_files(&self.log_dir, file_stem, self.keep);
                 let Ok(file) = open_log(&path) else { return };
                 guard.insert(file_stem.to_string(), (file, 0));
             } else {
@@ -163,5 +173,62 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("app.log.3")).unwrap(), "round 5");
         assert!(!dir.join("app.log.4").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_lines(logger: &MultiFileLogger, count: usize) {
+        for i in 0..count {
+            logger.log(
+                &Record::builder()
+                    .level(Level::Info)
+                    .target("mz_browser")
+                    .args(format_args!("line {i:05} {}", "x".repeat(60)))
+                    .build(),
+            );
+        }
+    }
+
+    /// Fork 新增（NEW-07）：运行中写满就轮转，不只是启动时；旧文件最多保留 keep 份，每份不超过上限
+    #[test]
+    fn the_logger_rotates_while_running() {
+        let dir = std::env::temp_dir().join(format!("mz-log-runtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let logger = MultiFileLogger::with_limits(dir.clone(), LevelFilter::Info, 2_000, 5);
+        write_lines(&logger, 400);
+        let stem = channels::file_stem_for_target("mz_browser");
+        let current = dir.join(format!("{stem}.log"));
+        assert!(current.exists());
+        for index in 1..=5 {
+            let rotated = dir.join(format!("{stem}.log.{index}"));
+            assert!(rotated.exists(), "{}", rotated.display());
+            assert!(std::fs::metadata(&rotated).unwrap().len() <= 2_000);
+        }
+        assert!(!dir.join(format!("{stem}.log.6")).exists());
+        assert!(std::fs::metadata(&current).unwrap().len() <= 2_000);
+        // 最新的内容在当前文件，紧接着的是 .1
+        let newest = std::fs::read_to_string(&current).unwrap();
+        assert!(newest.contains("line 00399"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&current).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        // 启动时已有的大文件：先轮转再写
+        drop(logger);
+        std::fs::write(&current, "y".repeat(5_000)).unwrap();
+        let restarted = MultiFileLogger::with_limits(dir.clone(), LevelFilter::Info, 2_000, 5);
+        write_lines(&restarted, 1);
+        assert_eq!(std::fs::metadata(dir.join(format!("{stem}.log.1"))).unwrap().len(), 5_000);
+        assert!(std::fs::metadata(&current).unwrap().len() < 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 生产环境的阈值：10MB、保留 5 份
+    #[test]
+    fn production_limits_are_ten_megabytes_and_five_files() {
+        assert_eq!(MAX_LOG_BYTES, 10 * 1024 * 1024);
+        assert_eq!(KEEP_ROTATED, 5);
+        let logger = MultiFileLogger::new(std::env::temp_dir(), LevelFilter::Info);
+        assert_eq!((logger.max_bytes, logger.keep), (MAX_LOG_BYTES, KEEP_ROTATED));
     }
 }

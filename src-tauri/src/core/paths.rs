@@ -34,6 +34,50 @@ struct BootstrapConfig {
 /// 路径管理器
 pub struct PathManager;
 
+/// Fork 新增：config / data / logs 往下收紧权限的层数
+#[cfg(unix)]
+const HARDEN_DEPTH: usize = 3;
+
+/// 只去掉组和其他人的权限，保留属主自己的（含可执行位）。改不了（不是自己的文件）时记下来，不报错。
+#[cfg(unix)]
+fn tighten_permissions(path: &Path, private: u32, skipped: &mut Vec<PathBuf>) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if mode & 0o077 == 0 {
+        return;
+    }
+    let wanted = (mode & 0o700) | (private & 0o700);
+    if fs::set_permissions(path, fs::Permissions::from_mode(wanted)).is_err() {
+        skipped.push(path.to_path_buf());
+    }
+}
+
+/// 收紧目录本身和其中的文件 / 子目录；`depth` 是还要往下进几层子目录（0 = 只处理这一层）。
+#[cfg(unix)]
+fn harden_tree(dir: &Path, depth: usize, skipped: &mut Vec<PathBuf>) {
+    tighten_permissions(dir, 0o700, skipped);
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_symlink() {
+            continue;
+        } else if kind.is_dir() {
+            if depth > 0 {
+                harden_tree(&path, depth - 1, skipped);
+            } else {
+                tighten_permissions(&path, 0o700, skipped);
+            }
+        } else if kind.is_file() {
+            tighten_permissions(&path, 0o600, skipped);
+        }
+    }
+}
+
 impl PathManager {
     /// 默认根目录（不受 bootstrap 影响）
     pub fn get_default_root_dir() -> Result<PathBuf> {
@@ -345,46 +389,28 @@ impl PathManager {
     }
 
     /// Fork 新增（Linux / macOS）：数据、配置、日志里有 Cookie、代理密码、MCP 令牌等，
-    /// 目录收紧到 700、其中的文件 600（只有当前用户能读）。只处理这几层，不递归到内核文件。
+    /// 目录收紧到 700、其中的文件 600（只有当前用户能读）。
+    /// 根目录只处理一层（下面的内核、浏览器缓存不动）；config / data / logs 往下处理几层，
+    /// 旧版本留下的文件（如 store.json.bak）也一起收紧。
+    /// 返回改不了权限的文件（通常属于别的用户，比如以前用 root 跑留下的），调用方写进日志。
     #[cfg(unix)]
-    pub fn harden_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let tighten = |path: &Path, private: u32| {
-            if let Ok(meta) = fs::symlink_metadata(path) {
-                if meta.file_type().is_symlink() {
-                    return;
-                }
-                let mode = meta.permissions().mode() & 0o7777;
-                // 只去掉组和其他人的权限，保留属主自己的（含可执行位）
-                let wanted = (mode & 0o700) | (private & 0o700);
-                if mode & 0o077 != 0 {
-                    let _ = fs::set_permissions(path, fs::Permissions::from_mode(wanted));
-                }
-            }
-        };
-        let mut dirs = Vec::new();
+    pub fn harden_permissions() -> Vec<PathBuf> {
+        let mut skipped = Vec::new();
         if let Ok(root) = Self::get_root_dir() {
-            dirs.push(root);
+            harden_tree(&root, 0, &mut skipped);
         }
-        dirs.extend(Self::get_config_dir().ok());
-        dirs.extend(Self::get_data_dir().ok());
-        dirs.extend(Self::get_bootstrap_logs_dir().ok());
-        for dir in dirs {
-            tighten(&dir, 0o700);
-            let Ok(entries) = fs::read_dir(&dir) else { continue };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    tighten(&path, 0o600);
-                } else if path.is_dir() {
-                    tighten(&path, 0o700);
-                }
-            }
+        for dir in [Self::get_config_dir(), Self::get_data_dir(), Self::get_bootstrap_logs_dir()].into_iter().flatten() {
+            harden_tree(&dir, HARDEN_DEPTH, &mut skipped);
         }
+        skipped.sort();
+        skipped.dedup();
+        skipped
     }
 
     #[cfg(not(unix))]
-    pub fn harden_permissions() {}
+    pub fn harden_permissions() -> Vec<PathBuf> {
+        Vec::new()
+    }
 
     fn environment_root(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
         let Some(value) = value else { return Ok(None) };
@@ -437,6 +463,34 @@ impl BootstrapConfig {
 #[cfg(test)]
 mod tests {
     use super::PathManager;
+
+    /// Fork 新增（NEW-07）：旧版本留下的文件、子目录里的文件也收紧到 600 / 700
+    #[cfg(unix)]
+    #[test]
+    fn hardening_tightens_leftover_and_nested_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mz-harden-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub/deeper")).unwrap();
+        for file in ["store.json.bak", "sub/a.log", "sub/deeper/b.db"] {
+            std::fs::write(dir.join(file), "x").unwrap();
+            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        std::fs::set_permissions(dir.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("run.sh"), "x").unwrap();
+        std::fs::set_permissions(dir.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut skipped = Vec::new();
+        super::harden_tree(&dir, 3, &mut skipped);
+        let mode = |p: &str| std::fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("store.json.bak"), 0o600);
+        assert_eq!(mode("sub/a.log"), 0o600);
+        assert_eq!(mode("sub/deeper/b.db"), 0o600);
+        assert_eq!(mode("sub"), 0o700);
+        // 属主自己的可执行位保留
+        assert_eq!(mode("run.sh"), 0o700);
+        assert!(skipped.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn environment_root_requires_an_absolute_path() {
