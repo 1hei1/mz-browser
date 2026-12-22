@@ -7,6 +7,8 @@
 //! * 策略可以用 `mz_browser_dialog` 改成「拒绝」或「手动」；手动时对话框保持打开，
 //!   工具返回 `DIALOG_OPEN`，由调用方用 `mz_browser_dialog` 接受或拒绝。
 //! * 最近处理过的对话框记在内存里，点击 / 快照的结果里会带上（`dialogs` 字段）。
+//! * 另外（NEW-04）：`wait: "none"` 的导航提前返回后，守护连接接手取消这个标签页的 HTTP 基本认证框，
+//!   直到新文档提交（或 [`AUTH_WATCH`] 到期），和 "load" 一样显示 401 内容。
 
 use std::{
     collections::HashMap,
@@ -108,7 +110,12 @@ struct GuardHandle {
 
 enum GuardCommand {
     Handle { target_id: String, accept: bool, prompt_text: Option<String>, reply: oneshot::Sender<Result<(), String>> },
+    /// Fork 新增（NEW-04）：接手取消某个标签页正在进行的导航的 HTTP 基本认证
+    CancelHttpAuth { target_id: String, reply: oneshot::Sender<Result<(), String>> },
 }
+
+/// 守护连接替一次导航取消认证框最多多久（导航本身最多等 20 秒）
+const AUTH_WATCH: Duration = Duration::from_secs(30);
 
 static ENVS: LazyLock<Mutex<HashMap<String, EnvState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -174,6 +181,36 @@ pub fn status(env_uuid: &str) -> Value {
             "watching": guard,
         })
     })
+}
+
+/// Fork 新增（NEW-04）：给单次连接用的交接函数（见 [`cdp::AuthHandoff`]）
+pub fn auth_handoff(env_uuid: &str) -> cdp::AuthHandoff {
+    let env = env_uuid.to_string();
+    std::sync::Arc::new(move |target_id: String| -> futures::future::BoxFuture<'static, bool> {
+        let env = env.clone();
+        Box::pin(async move { cancel_http_auth(&env, &target_id).await })
+    })
+}
+
+/// 让守护连接在这个标签页的下一次文档提交前自动取消 HTTP 基本认证。返回守护连接是否已经接手。
+pub async fn cancel_http_auth(env_uuid: &str, target_id: &str) -> bool {
+    let sender = with_env(env_uuid, |state| {
+        state.guard.as_ref().filter(|g| g.alive.load(Ordering::SeqCst)).map(|g| g.commands.clone())
+    });
+    let Some(sender) = sender else { return false };
+    // 守护连接刚启动 / 标签页刚打开时可能还没附加上，稍等重试几次
+    for _ in 0..10 {
+        let (reply, wait) = oneshot::channel();
+        if sender.send(GuardCommand::CancelHttpAuth { target_id: target_id.to_string(), reply }).is_err() {
+            return false;
+        }
+        match tokio::time::timeout(Duration::from_secs(3), wait).await {
+            Ok(Ok(Ok(()))) => return true,
+            Ok(Ok(Err(_))) => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// 让守护连接接受 / 拒绝某个标签页上开着的对话框。
@@ -264,8 +301,25 @@ async fn run_guard(
     socket.send(message).await.map_err(|e| e.to_string())?;
     let mut sessions: HashMap<String, String> = HashMap::new();
     let mut replies: HashMap<u64, oneshot::Sender<Result<(), String>>> = HashMap::new();
+    // 正在替导航取消认证的会话 → 到期时间
+    let mut auth_watch: HashMap<String, tokio::time::Instant> = HashMap::new();
     loop {
+        let next_expiry = auth_watch.values().min().copied();
         tokio::select! {
+            _ = async {
+                match next_expiry {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                let now = tokio::time::Instant::now();
+                let expired: Vec<String> = auth_watch.iter().filter(|(_, at)| **at <= now).map(|(s, _)| s.clone()).collect();
+                for session in expired {
+                    auth_watch.remove(&session);
+                    let (_, message) = send("Fetch.disable", json!({}), Some(&session));
+                    socket.send(message).await.map_err(|e| e.to_string())?;
+                }
+            }
             frame = socket.next() => {
                 let Some(frame) = frame else { return Ok(()) };
                 let frame = frame.map_err(|e| e.to_string())?;
@@ -299,8 +353,35 @@ async fn run_guard(
                         let (_, message) = send("Page.enable", json!({}), Some(session));
                         socket.send(message).await.map_err(|e| e.to_string())?;
                     }
+                    "Fetch.requestPaused" => {
+                        // 只为取消认证才拦截，请求本身照常放行
+                        let (Some(session), Some(id)) = (value["sessionId"].as_str(), params["requestId"].as_str()) else { continue };
+                        let (_, message) = send("Fetch.continueRequest", json!({ "requestId": id }), Some(session));
+                        socket.send(message).await.map_err(|e| e.to_string())?;
+                    }
+                    "Fetch.authRequired" => {
+                        let (Some(session), Some(id)) = (value["sessionId"].as_str(), params["requestId"].as_str()) else { continue };
+                        // 代理认证交给内核；网站的登录框取消，页面显示 401 内容
+                        let proxy = params["authChallenge"]["source"].as_str() == Some("Proxy");
+                        let response = if proxy { "Default" } else { "CancelAuth" };
+                        let (_, message) = send(
+                            "Fetch.continueWithAuth",
+                            json!({ "requestId": id, "authChallengeResponse": { "response": response } }),
+                            Some(session),
+                        );
+                        socket.send(message).await.map_err(|e| e.to_string())?;
+                    }
+                    "Page.frameNavigated" => {
+                        // 主框架提交了新文档：这次导航结束，不再拦截
+                        let Some(session) = value["sessionId"].as_str() else { continue };
+                        if params["frame"].get("parentId").is_none() && auth_watch.remove(session).is_some() {
+                            let (_, message) = send("Fetch.disable", json!({}), Some(session));
+                            socket.send(message).await.map_err(|e| e.to_string())?;
+                        }
+                    }
                     "Target.detachedFromTarget" => {
                         if let Some(session) = params["sessionId"].as_str() {
+                            auth_watch.remove(session);
                             if let Some(target) = sessions.remove(session) {
                                 with_env(env_uuid, |state| {
                                     state.pending.remove(&target);
@@ -344,8 +425,25 @@ async fn run_guard(
                 }
             }
             command = commands.recv() => {
-                let Some(GuardCommand::Handle { target_id, accept, prompt_text, reply }) = command else {
-                    return Ok(());
+                let Some(command) = command else { return Ok(()) };
+                let (target_id, accept, prompt_text, reply) = match command {
+                    GuardCommand::Handle { target_id, accept, prompt_text, reply } => (target_id, accept, prompt_text, reply),
+                    GuardCommand::CancelHttpAuth { target_id, reply } => {
+                        let Some(session) = sessions.iter().find(|(_, t)| **t == target_id).map(|(s, _)| s.clone()) else {
+                            let _ = reply.send(Err("The guard is not attached to this page".into()));
+                            continue;
+                        };
+                        let (id, message) = send(
+                            "Fetch.enable",
+                            json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }],
+                                    "handleAuthRequests": true }),
+                            Some(&session),
+                        );
+                        replies.insert(id, reply);
+                        auth_watch.insert(session, tokio::time::Instant::now() + AUTH_WATCH);
+                        socket.send(message).await.map_err(|e| e.to_string())?;
+                        continue;
+                    }
                 };
                 let session = with_env(env_uuid, |state| state.pending.get(&target_id).map(|(s, _)| s.clone()))
                     .or_else(|| sessions.iter().find(|(_, t)| **t == target_id).map(|(s, _)| s.clone()));
@@ -392,5 +490,81 @@ mod tests {
         assert_eq!(recent.len(), MAX_RECENT);
         assert_eq!(recent.last().unwrap()["message"], "m7");
         assert!(take_recent(env, "T").is_empty());
+    }
+
+    /// Fork 新增（NEW-04 余留 2）：守护连接接手后，取消网站的认证框（代理认证不动）、放行被拦的请求，
+    /// 主框架提交新文档后关掉拦截；没附加的标签页报错
+    #[tokio::test]
+    async fn guard_cancels_http_auth_until_the_document_commits() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Arc<Mutex<Vec<Value>>> = Default::default();
+        let seen = log.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(&text).unwrap();
+                seen.lock().unwrap().push(request.clone());
+                let method = request["method"].as_str().unwrap_or("").to_string();
+                let _ = ws.send(Message::text(json!({"id": request["id"], "result": {}}).to_string())).await;
+                if method == "Target.setAutoAttach" {
+                    let attached = json!({"method":"Target.attachedToTarget","params":{"sessionId":"GS",
+                        "targetInfo":{"targetId":"T","type":"page","url":"https://example.com/"},"waitingForDebugger":false}});
+                    let _ = ws.send(Message::text(attached.to_string())).await;
+                }
+                if method == "Fetch.enable" {
+                    let events = [
+                        json!({"method":"Fetch.requestPaused","sessionId":"GS","params":{"requestId":"R1","request":{"url":"https://example.com/a"}}}),
+                        json!({"method":"Fetch.authRequired","sessionId":"GS","params":{"requestId":"R2","authChallenge":{"source":"Server","scheme":"basic"}}}),
+                        json!({"method":"Fetch.authRequired","sessionId":"GS","params":{"requestId":"R3","authChallenge":{"source":"Proxy","scheme":"basic"}}}),
+                        json!({"method":"Page.frameNavigated","sessionId":"GS","params":{"frame":{"id":"F","loaderId":"L","url":"https://example.com/a"}}}),
+                    ];
+                    for event in events {
+                        let _ = ws.send(Message::text(event.to_string())).await;
+                    }
+                }
+            }
+        });
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let endpoint = format!("ws://127.0.0.1:{port}/devtools/browser/test");
+        tokio::spawn(async move {
+            let _ = run_guard("test-env-auth", &endpoint, receiver).await;
+        });
+        let methods = |log: &Arc<Mutex<Vec<Value>>>| -> Vec<String> {
+            log.lock().unwrap().iter().map(|r| r["method"].as_str().unwrap_or("").to_string()).collect()
+        };
+        for _ in 0..50 {
+            if methods(&log).iter().any(|m| m == "Page.enable") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let (reply, wait) = oneshot::channel();
+        commands.send(GuardCommand::CancelHttpAuth { target_id: "missing".into(), reply }).unwrap();
+        assert!(wait.await.unwrap().is_err());
+        let (reply, wait) = oneshot::channel();
+        commands.send(GuardCommand::CancelHttpAuth { target_id: "T".into(), reply }).unwrap();
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), wait).await.unwrap().unwrap(), Ok(()));
+        for _ in 0..50 {
+            if methods(&log).iter().any(|m| m == "Fetch.disable") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let log = log.lock().unwrap().clone();
+        let find = |method: &str, id: &str| {
+            log.iter().find(|r| r["method"] == method && r["params"]["requestId"] == id).cloned()
+        };
+        let enable = log.iter().find(|r| r["method"] == "Fetch.enable").expect("Fetch.enable");
+        assert_eq!(enable["sessionId"], "GS");
+        assert_eq!(enable["params"]["handleAuthRequests"], true);
+        assert!(find("Fetch.continueRequest", "R1").is_some());
+        assert_eq!(find("Fetch.continueWithAuth", "R2").unwrap()["params"]["authChallengeResponse"]["response"], "CancelAuth");
+        assert_eq!(find("Fetch.continueWithAuth", "R3").unwrap()["params"]["authChallengeResponse"]["response"], "Default");
+        let disable = log.iter().find(|r| r["method"] == "Fetch.disable").expect("Fetch.disable after commit");
+        assert_eq!(disable["sessionId"], "GS");
     }
 }

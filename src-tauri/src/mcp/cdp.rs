@@ -420,6 +420,10 @@ pub fn outline(
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
+/// Fork 新增：`wait: "none"` 的导航还没等到服务器响应就返回时，把「取消 HTTP 基本认证」交给
+/// 常驻连接（对话框守护）继续做，参数是标签页 id；返回是否交接成功。单次连接一关，它的拦截就没了。
+pub type AuthHandoff = std::sync::Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+
 /// One short-lived browser-level CDP connection. Requests are strictly sequential.
 pub struct CdpConnection {
     socket: Socket,
@@ -437,6 +441,8 @@ pub struct CdpConnection {
     /// 导航期间自动取消 HTTP 基本认证（否则页面一直停在登录框）
     cancel_http_auth: bool,
     http_auth_cancelled: bool,
+    /// Fork 新增：见 [`AuthHandoff`]
+    auth_handoff: Option<AuthHandoff>,
 }
 
 impl CdpConnection {
@@ -467,6 +473,7 @@ impl CdpConnection {
             dialogs: Vec::new(),
             cancel_http_auth: false,
             http_auth_cancelled: false,
+            auth_handoff: None,
         })
     }
 
@@ -478,6 +485,19 @@ impl CdpConnection {
     pub fn with_dialog_policy(mut self, policy: super::dialogs::DialogPolicy) -> Self {
         self.dialog_policy = policy;
         self
+    }
+
+    pub fn with_auth_handoff(mut self, handoff: AuthHandoff) -> Self {
+        self.auth_handoff = Some(handoff);
+        self
+    }
+
+    /// 把某个标签页正在进行的导航的 HTTP 基本认证交给常驻连接取消（没有常驻连接时返回 false）
+    pub async fn hand_off_http_auth(&self, target_id: &str) -> bool {
+        match &self.auth_handoff {
+            Some(handoff) => handoff(target_id.to_string()).await,
+            None => false,
+        }
     }
 
     pub fn full_access(&self) -> bool {

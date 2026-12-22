@@ -42,6 +42,8 @@ const ALLOWED_KEYS: [(&str, &str, u32); 13] = [
 const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Fork 新增（NEW-04）：`wait: "none"` 最多等 Page.navigate 回复这么久（很快的下载 / 网络错误还能报出来）
 const NAVIGATE_NO_WAIT: Duration = Duration::from_millis(150);
+/// Fork 新增：`wait: "none"` 收到 Page.navigate 回复后，最多再等新文档提交（Page.frameNavigated）这么久
+const COMMIT_WAIT: Duration = Duration::from_secs(1);
 /// 导航提交后最多再等多久加载完
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -138,8 +140,19 @@ fn require_authorized_url(url: &str, origins: &[String]) -> Result<(), McpToolEr
 struct Navigation {
     loaded: bool,
     http_auth_cancelled: bool,
-    /// Fork 新增：`wait: "none"` 时没等到服务器响应就返回了：(请求的地址, 导航前的页面状态)
-    pending: Option<(String, Value)>,
+    /// Fork 新增：`wait: "none"` 的结果细节（其它档为 None）
+    no_wait: Option<NoWait>,
+}
+
+/// Fork 新增（NEW-04）：`wait: "none"` 返回时页面到了哪一步
+struct NoWait {
+    /// 请求的地址（结果里的 `requestedUrl`）
+    requested: String,
+    /// 新文档还没提交：导航前的页面状态（`url` / `title` 成对用旧页面的）
+    before: Option<Value>,
+    /// 新文档已提交：主框架的新地址和现读的标题（没有标题时为空串，不用旧标题）
+    committed_url: Option<String>,
+    fresh_title: Option<String>,
 }
 
 /// 等页面加载到指定阶段。返回是否等到了（超时不算失败，页面通常已能操作）。
@@ -178,18 +191,24 @@ async fn navigate_session(
 ) -> Result<Navigation, McpToolError> {
     conn.clear_events(session);
     if wait == WaitUntil::Commit {
-        return navigate_without_waiting(conn, origins, session, target_id, url).await;
+        // 先读导航前的状态（读的时候还不拦截请求）
+        let mut before = current_state(conn, origins, target_id, Some(session)).await?;
+        // 旧页面的提示（如空白页「不是普通网页」）对正在打开的新地址没意义
+        if let Some(state) = before.as_object_mut() {
+            state.remove("note");
+        }
+        let fetch = enable_auth_cancel(conn, session).await;
+        let result = navigate_without_waiting(conn, session, target_id, url, before).await;
+        // 还没等到服务器响应：认证框之后才可能出现，交给常驻连接取消（这次连接马上就关了）
+        if matches!(&result, Ok(n) if n.no_wait.as_ref().is_some_and(|w| w.before.is_some())) && fetch {
+            if !conn.hand_off_http_auth(target_id).await {
+                log::info!("MCP navigate wait=none: no guard connection to cancel a later HTTP auth prompt");
+            }
+        }
+        disable_auth_cancel(conn, session, fetch).await;
+        return result;
     }
-    conn.set_cancel_http_auth(true);
-    let fetch = conn
-        .send(
-            "Fetch.enable",
-            json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }],
-                    "handleAuthRequests": true }),
-            Some(session),
-        )
-        .await
-        .is_ok();
+    let fetch = enable_auth_cancel(conn, session).await;
     let result = async {
         let reply = conn.send_with_timeout("Page.navigate", json!({ "url": url }), Some(session), NAVIGATE_TIMEOUT).await?;
         if reply.get("isDownload").and_then(Value::as_bool) == Some(true) {
@@ -214,34 +233,55 @@ async fn navigate_session(
         } else {
             true
         };
-        Ok(Navigation { loaded, http_auth_cancelled: conn.http_auth_cancelled(), pending: None })
+        Ok(Navigation { loaded, http_auth_cancelled: conn.http_auth_cancelled(), no_wait: None })
     }
     .await;
+    disable_auth_cancel(conn, session, fetch).await;
+    result
+}
+
+/// 导航期间拦截主文档请求，网站的 HTTP 基本认证框自动取消（页面显示 401 内容，可读）。
+/// 代理认证不动（交给内核）。返回 Fetch 是否打开了。
+async fn enable_auth_cancel(conn: &mut CdpConnection, session: &str) -> bool {
+    conn.set_cancel_http_auth(true);
+    conn.send(
+        "Fetch.enable",
+        json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }],
+                "handleAuthRequests": true }),
+        Some(session),
+    )
+    .await
+    .is_ok()
+}
+
+async fn disable_auth_cancel(conn: &mut CdpConnection, session: &str, fetch: bool) {
     if fetch {
         let _ = conn.send("Fetch.disable", json!({}), Some(session)).await;
     }
     conn.set_cancel_http_auth(false);
-    result
 }
 
 /// Fork 新增（NEW-04）：`wait: "none"` 不等服务器响应。Page.navigate 要等响应头才回复，
-/// 所以只等它 [`NAVIGATE_NO_WAIT`]：等到了照常处理下载和网络错误；没等到就返回导航前的页面状态
-/// （地址、标题都还是旧的）加 `navigationPending` / `requestedUrl`，晚到的回复之后按过期回复丢弃。
-/// 这一档不拦截 HTTP 基本认证，也报不了之后才出现的下载 / 网络错误，结果用 tabs / snapshot 看。
+/// 所以只等它 [`NAVIGATE_NO_WAIT`]：
+/// * 没等到：返回导航前的页面状态（`url` / `title` 都是旧页面的），晚到的回复之后按过期回复丢弃；
+/// * 等到了：下载 / 网络错误照常报错；否则再等新文档提交（最多 [`COMMIT_WAIT`]），提交了就用新地址 +
+///   现读的标题（还没有标题时为空串），页面已经加载完（readyState complete）时 `loaded: true`。
+/// HTTP 基本认证由调用方打开的 Fetch 拦截取消（之后出现的交给常驻连接），和 "load" 一样显示 401 内容。
 async fn navigate_without_waiting(
     conn: &mut CdpConnection,
-    origins: &[String],
     session: &str,
     target_id: &str,
     url: &str,
+    before: Value,
 ) -> Result<Navigation, McpToolError> {
-    let mut before = current_state(conn, origins, target_id, Some(session)).await?;
-    // 旧页面的提示（如空白页「不是普通网页」）对正在打开的新地址没意义
-    if let Some(state) = before.as_object_mut() {
-        state.remove("note");
-    }
+    let requested = public_url(url);
+    let pending = |before: Value, auth: bool| Navigation {
+        loaded: false,
+        http_auth_cancelled: auth,
+        no_wait: Some(NoWait { requested: requested.clone(), before: Some(before), committed_url: None, fresh_title: None }),
+    };
     let Some(reply) = conn.send_briefly("Page.navigate", json!({ "url": url }), session, NAVIGATE_NO_WAIT).await? else {
-        return Ok(Navigation { loaded: false, http_auth_cancelled: false, pending: Some((public_url(url), before)) });
+        return Ok(pending(before, conn.http_auth_cancelled()));
     };
     if reply.get("isDownload").and_then(Value::as_bool) == Some(true) {
         return Err(McpToolError::coded(
@@ -251,17 +291,59 @@ async fn navigate_without_waiting(
         .with_details(json!({ "pageId": target_id })));
     }
     if let Some(error) = reply.get("errorText").and_then(Value::as_str).filter(|e| !e.is_empty()) {
-        return Err(McpToolError::coded(
-            "NAVIGATION_FAILED",
-            format!("{} (the tab shows the browser's error page; it can be read, navigated elsewhere or closed)", truncate(error, 100)),
-        )
-        .with_details(json!({ "pageId": target_id, "errorText": truncate(error, 100) })));
+        let hint = if error == "net::ERR_ABORTED" {
+            " (the response was probably a download or had no content; the page did not change)"
+        } else {
+            " (the tab shows the browser's error page; it can be read, navigated elsewhere or closed)"
+        };
+        return Err(McpToolError::coded("NAVIGATION_FAILED", format!("{}{hint}", truncate(error, 100)))
+            .with_details(json!({ "pageId": target_id, "errorText": truncate(error, 100) })));
     }
-    // 服务器很快就响应了：导航已提交，按新页面返回
-    Ok(Navigation { loaded: false, http_auth_cancelled: false, pending: None })
+    // 跨文档导航：等主框架提交新文档（回复到了通常就已提交）；同文档导航（只改 #片段）没有 loaderId
+    let loader = reply.get("loaderId").and_then(Value::as_str).filter(|l| !l.is_empty()).map(str::to_string);
+    let committed_url = match &loader {
+        Some(loader) => {
+            let committed = conn
+                .wait_event(session, COMMIT_WAIT, |e| {
+                    e.get("method").and_then(Value::as_str) == Some("Page.frameNavigated")
+                        && e["params"]["frame"].get("parentId").is_none()
+                        && e["params"]["frame"]["loaderId"].as_str() == Some(loader.as_str())
+                })
+                .await?;
+            let Some(event) = committed else {
+                // 回复到了但新文档还没提交：仍按旧页面返回，避免新地址配旧标题
+                return Ok(pending(before, conn.http_auth_cancelled()));
+            };
+            let frame = &event["params"]["frame"];
+            let mut frame_url = frame["url"].as_str().unwrap_or("").to_string();
+            if let Some(fragment) = frame["urlFragment"].as_str() {
+                frame_url.push_str(fragment);
+            }
+            Some(frame_url).filter(|u| !u.is_empty())
+        }
+        None => None,
+    };
+    // 标题、加载状态从新文档现读（目标信息里的标题可能还是旧页面的）
+    let probe = conn
+        .send(
+            "Runtime.evaluate",
+            json!({ "expression": "({ title: document.title, readyState: document.readyState })", "returnByValue": true }),
+            Some(session),
+        )
+        .await
+        .ok();
+    let value = probe.as_ref().map(|p| &p["result"]["value"]);
+    let fresh_title = value.and_then(|v| v["title"].as_str()).unwrap_or("").to_string();
+    let loaded = value.and_then(|v| v["readyState"].as_str()) == Some("complete");
+    Ok(Navigation {
+        loaded,
+        http_auth_cancelled: conn.http_auth_cancelled(),
+        no_wait: Some(NoWait { requested, before: None, committed_url, fresh_title: Some(fresh_title) }),
+    })
 }
 
-/// 导航后的结果：`wait: "none"` 没等到响应时用导航前的状态（旧地址 / 旧标题），否则读当前状态
+/// 导航后的结果：`wait: "none"` 新文档没提交时用导航前的状态（旧地址 + 旧标题），否则读当前状态
+/// （"none" 已提交时地址用提交的新地址、标题用现读的）
 async fn finished_state(
     conn: &mut CdpConnection,
     origins: &[String],
@@ -269,19 +351,34 @@ async fn finished_state(
     session: &str,
     navigation: &Navigation,
 ) -> Result<Value, McpToolError> {
-    let state = match &navigation.pending {
-        Some((_, before)) => before.clone(),
-        None => current_state(conn, origins, target_id, Some(session)).await?,
+    let state = match navigation.no_wait.as_ref().and_then(|w| w.before.as_ref()) {
+        Some(before) => before.clone(),
+        None => {
+            let mut state = current_state(conn, origins, target_id, Some(session)).await?;
+            if let Some(no_wait) = &navigation.no_wait {
+                if state.get("closed").is_none() {
+                    if let Some(url) = &no_wait.committed_url {
+                        if state.get("errorPage").is_none() {
+                            state["url"] = json!(public_url(url));
+                        }
+                    }
+                    if let Some(title) = &no_wait.fresh_title {
+                        state["title"] = json!(truncate(title, 256));
+                    }
+                }
+            }
+            state
+        }
     };
     Ok(navigation_state(state, navigation))
 }
 
 fn navigation_state(mut state: Value, navigation: &Navigation) -> Value {
     state["loaded"] = json!(navigation.loaded);
-    if let Some((requested, _)) = &navigation.pending {
-        // `url` / `title` 还是旧页面的；服务器响应后才会换成新地址
-        state["navigationPending"] = json!(true);
-        state["requestedUrl"] = json!(requested);
+    if let Some(no_wait) = &navigation.no_wait {
+        // "none" 总是带这两个字段：加载完之前 navigationPending 都是 true
+        state["navigationPending"] = json!(!navigation.loaded);
+        state["requestedUrl"] = json!(no_wait.requested);
     }
     if navigation.http_auth_cancelled {
         state["httpAuthCancelled"] = json!(true);
@@ -1506,31 +1603,68 @@ mod tests {
 
     /// Fork 新增（NEW-04）：假内核，Page.navigate 的回复晚 `delay` 才发（模拟响应头很慢的服务器）
     async fn slow_kernel(replies: Vec<(&'static str, Value)>, navigate_reply: Value, delay: Duration) -> CdpConnection {
+        let script = NavScript { reply: navigate_reply, delay, events: Vec::new(), auth: false };
+        scripted_kernel(replies, script).await.0
+    }
+
+    /// Page.navigate 的剧本：`auth` 时先发 Fetch.authRequired，客户端回复 continueWithAuth 后才开始计时；
+    /// 到点先发 `events`（如 Page.frameNavigated）再发回复
+    struct NavScript {
+        reply: Value,
+        delay: Duration,
+        events: Vec<Value>,
+        auth: bool,
+    }
+
+    type RequestLog = std::sync::Arc<std::sync::Mutex<Vec<Value>>>;
+
+    async fn scripted_kernel(replies: Vec<(&'static str, Value)>, script: NavScript) -> (CdpConnection, RequestLog) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let log: RequestLog = Default::default();
+        let seen = log.clone();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_async(stream).await.unwrap();
-            let mut late: Vec<(Value, tokio::time::Instant)> = Vec::new();
+            // (Page.navigate 的 id, 到点时间；None = 等认证答复)
+            let mut late: Vec<(Value, Option<tokio::time::Instant>)> = Vec::new();
             loop {
-                let next_due = late.iter().map(|(_, at)| *at).min();
+                let next_due = late.iter().filter_map(|(_, at)| *at).min();
                 tokio::select! {
                     _ = async { tokio::time::sleep_until(next_due.unwrap()).await }, if next_due.is_some() => {
                         let now = tokio::time::Instant::now();
-                        let (due, rest): (Vec<_>, Vec<_>) = late.drain(..).partition(|(_, at)| *at <= now);
+                        let (due, rest): (Vec<_>, Vec<_>) = late.drain(..).partition(|(_, at)| at.is_some_and(|at| at <= now));
                         late = rest;
                         for (id, _) in due {
-                            let reply = json!({"id": id, "result": navigate_reply});
+                            for event in &script.events {
+                                let _ = ws.send(Message::text(event.to_string())).await;
+                            }
+                            let reply = json!({"id": id, "result": script.reply});
                             let _ = ws.send(Message::text(reply.to_string())).await;
                         }
                     }
                     message = ws.next() => {
                         let Some(Ok(Message::Text(text))) = message else { break };
                         let request: Value = serde_json::from_str(&text).unwrap();
+                        seen.lock().unwrap().push(request.clone());
                         let method = request["method"].as_str().unwrap().to_string();
                         if method == "Page.navigate" {
-                            late.push((request["id"].clone(), tokio::time::Instant::now() + delay));
+                            if script.auth {
+                                let event = json!({"method":"Fetch.authRequired","sessionId":"S","params":{
+                                    "requestId":"R1","request":{"url":request["params"]["url"]},
+                                    "authChallenge":{"source":"Server","origin":"https://example.com","scheme":"basic","realm":"r"}}});
+                                let _ = ws.send(Message::text(event.to_string())).await;
+                                late.push((request["id"].clone(), None));
+                            } else {
+                                late.push((request["id"].clone(), Some(tokio::time::Instant::now() + script.delay)));
+                            }
                             continue;
+                        }
+                        if method == "Fetch.continueWithAuth" {
+                            let at = tokio::time::Instant::now() + script.delay;
+                            for entry in late.iter_mut().filter(|(_, at)| at.is_none()) {
+                                entry.1 = Some(at);
+                            }
                         }
                         let result = replies.iter().find(|(m, _)| *m == method).map(|(_, r)| r.clone()).unwrap_or_else(|| json!({}));
                         let _ = ws.send(Message::text(json!({"id": request["id"], "result": result}).to_string())).await;
@@ -1538,7 +1672,24 @@ mod tests {
                 }
             }
         });
-        CdpConnection::connect_validated(&format!("ws://127.0.0.1:{port}/devtools/browser/test")).await.unwrap()
+        let conn = CdpConnection::connect_validated(&format!("ws://127.0.0.1:{port}/devtools/browser/test")).await.unwrap();
+        (conn, log)
+    }
+
+    /// 主框架提交新文档的事件
+    fn committed(url: &str) -> Value {
+        json!({"method":"Page.frameNavigated","sessionId":"S",
+            "params":{"frame":{"id":"F","loaderId":"L","url":url,"securityOrigin":"https://example.com"},"type":"Navigation"}})
+    }
+
+    /// 导航前目标信息里是旧页面「Slow」；Runtime.evaluate 读到新文档的标题 / 加载状态
+    fn stale_title_replies(title: &str, ready_state: &str) -> Vec<(&'static str, Value)> {
+        let mut replies = vec![
+            ("Target.getTargetInfo", json!({"targetInfo":{"targetId":"A","type":"page","title":"Slow","url":"https://example.com/slow.html"}})),
+            ("Runtime.evaluate", json!({"result":{"type":"object","value":{"title":title,"readyState":ready_state}}})),
+        ];
+        replies.extend(page_replies());
+        replies
     }
 
     /// Fork 新增（NEW-04）：服务器 2 秒才给响应头，`wait: "none"` 也立刻返回旧地址；晚到的回复不影响后续命令
@@ -1594,6 +1745,143 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let state = current_state(&mut slow, &origins(), "A", None).await.unwrap();
         assert_eq!(state["ok"], true);
+    }
+
+    /// Fork 新增（NEW-04 余留 1）：服务器很快响应、新文档已提交：url 是新地址，title 现读（没有标题时为空串，
+    /// 不是旧页面的「Slow」），没加载完时 navigationPending:true，总带 requestedUrl
+    #[tokio::test]
+    async fn wait_none_fast_commit_reports_the_new_page_coherently() {
+        let script = NavScript {
+            reply: json!({"frameId":"F","loaderId":"L"}),
+            delay: Duration::from_millis(5),
+            events: vec![committed("https://example.com/adv.html")],
+            auth: false,
+        };
+        let (mut conn, _) = scripted_kernel(stale_title_replies("", "loading"), script).await;
+        let state = navigate(&mut conn, &origins(), "A", "https://example.com/adv.html", WaitUntil::Commit).await.unwrap();
+        assert_eq!(state["url"], "https://example.com/adv.html");
+        assert_eq!(state["title"], "");
+        assert_eq!(state["loaded"], false);
+        assert_eq!(state["navigationPending"], true);
+        assert_eq!(state["requestedUrl"], "https://example.com/adv.html");
+        assert!(state.get("httpAuthCancelled").is_none());
+    }
+
+    /// Fork 新增（NEW-04 余留 1）：已经加载完（readyState complete）时 loaded:true、navigationPending:false
+    #[tokio::test]
+    async fn wait_none_fast_load_is_not_pending() {
+        let script = NavScript {
+            reply: json!({"frameId":"F","loaderId":"L"}),
+            delay: Duration::from_millis(5),
+            events: vec![committed("https://example.com/test.html")],
+            auth: false,
+        };
+        let (mut conn, _) = scripted_kernel(stale_title_replies("Test page", "complete"), script).await;
+        let state = navigate(&mut conn, &origins(), "A", "https://example.com/test.html", WaitUntil::Commit).await.unwrap();
+        assert_eq!(state["url"], "https://example.com/test.html");
+        assert_eq!(state["title"], "Test page");
+        assert_eq!(state["loaded"], true);
+        assert_eq!(state["navigationPending"], false);
+        assert_eq!(state["requestedUrl"], "https://example.com/test.html");
+    }
+
+    /// Fork 新增（NEW-04 余留 1）：回复到了但没看到新文档提交：仍按旧页面成对返回（旧地址 + 旧标题）
+    #[tokio::test]
+    async fn wait_none_reply_without_commit_keeps_the_old_pair() {
+        let script = NavScript {
+            reply: json!({"frameId":"F","loaderId":"L"}),
+            delay: Duration::from_millis(5),
+            events: Vec::new(),
+            auth: false,
+        };
+        let (mut conn, _) = scripted_kernel(stale_title_replies("", "loading"), script).await;
+        let state = navigate(&mut conn, &origins(), "A", "https://example.com/adv.html", WaitUntil::Commit).await.unwrap();
+        assert_eq!(state["title"], "Slow");
+        assert_eq!(state["url"], "https://example.com/slow.html");
+        assert_eq!(state["navigationPending"], true);
+        assert_eq!(state["loaded"], false);
+        assert_eq!(state["requestedUrl"], "https://example.com/adv.html");
+    }
+
+    /// Fork 新增（NEW-04 余留 1）：新标签页很快提交：url 新地址配现读标题，不再是 about:blank 标题
+    #[tokio::test]
+    async fn open_tab_wait_none_fast_commit_reads_the_fresh_title() {
+        let mut replies = vec![
+            ("Target.createTarget", json!({"targetId":"N"})),
+            ("Target.getTargetInfo", json!({"targetInfo":{"targetId":"N","type":"page","title":"about:blank","url":"https://example.com/test.html"}})),
+            ("Page.getFrameTree", json!({"frameTree":{"frame":{"url":"https://example.com/test.html"}}})),
+            ("Runtime.evaluate", json!({"result":{"type":"object","value":{"title":"","readyState":"interactive"}}})),
+        ];
+        replies.extend(page_replies());
+        let script = NavScript {
+            reply: json!({"frameId":"F","loaderId":"L"}),
+            delay: Duration::from_millis(5),
+            events: vec![committed("https://example.com/test.html")],
+            auth: false,
+        };
+        let (mut conn, _) = scripted_kernel(replies, script).await;
+        let state = open_tab(&mut conn, &origins(), "https://example.com/test.html", WaitUntil::Commit).await.unwrap();
+        assert_eq!(state["pageId"], "N");
+        assert_eq!(state["url"], "https://example.com/test.html");
+        assert_eq!(state["title"], "");
+        assert_eq!(state["navigationPending"], true);
+        assert_eq!(state["requestedUrl"], "https://example.com/test.html");
+    }
+
+    /// Fork 新增（NEW-04 余留 2）：HTTP 401 基本认证 + `wait: "none"`：认证框被取消（不是 NAVIGATION_FAILED），
+    /// 401 页面提交，返回 ok + httpAuthCancelled:true；拦截用完就关
+    #[tokio::test]
+    async fn wait_none_cancels_http_auth_like_load() {
+        let script = NavScript {
+            reply: json!({"frameId":"F","loaderId":"L"}),
+            delay: Duration::from_millis(5),
+            events: vec![committed("https://example.com/basic-auth")],
+            auth: true,
+        };
+        let (mut conn, log) = scripted_kernel(stale_title_replies("401 Unauthorized", "complete"), script).await;
+        let state = navigate(&mut conn, &origins(), "A", "https://example.com/basic-auth", WaitUntil::Commit).await.unwrap();
+        assert_eq!(state["ok"], true);
+        assert_eq!(state["httpAuthCancelled"], true);
+        assert_eq!(state["url"], "https://example.com/basic-auth");
+        assert_eq!(state["title"], "401 Unauthorized");
+        assert_eq!(state["requestedUrl"], "https://example.com/basic-auth");
+        let log = log.lock().unwrap().clone();
+        let method = |r: &Value| r["method"].as_str().unwrap_or("").to_string();
+        let enable = log.iter().position(|r| method(r) == "Fetch.enable").expect("Fetch.enable");
+        let navigate_at = log.iter().position(|r| method(r) == "Page.navigate").unwrap();
+        assert!(enable < navigate_at);
+        assert_eq!(log[enable]["params"]["handleAuthRequests"], true);
+        let answer = log.iter().find(|r| method(r) == "Fetch.continueWithAuth").expect("auth answered");
+        assert_eq!(answer["params"]["authChallengeResponse"]["response"], "CancelAuth");
+        assert!(log.iter().any(|r| method(r) == "Fetch.disable"));
+    }
+
+    /// Fork 新增（NEW-04 余留 2）：服务器慢、提前返回时，取消认证交给常驻连接（在关掉本连接的拦截之前）
+    #[tokio::test]
+    async fn wait_none_hands_http_auth_to_the_guard_when_returning_early() {
+        let script = NavScript {
+            reply: json!({"frameId":"F","loaderId":"L"}),
+            delay: Duration::from_secs(2),
+            events: Vec::new(),
+            auth: false,
+        };
+        let (conn, log) = scripted_kernel(page_replies(), script).await;
+        let record = log.clone();
+        let handoff: super::super::cdp::AuthHandoff = std::sync::Arc::new(move |target: String| -> futures::future::BoxFuture<'static, bool> {
+            record.lock().unwrap().push(json!({"method":"<handoff>","target":target}));
+            Box::pin(async { true })
+        });
+        let mut conn = conn.with_auth_handoff(handoff);
+        let started = std::time::Instant::now();
+        let state = navigate(&mut conn, &origins(), "A", "https://example.com/slow-auth", WaitUntil::Commit).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+        assert_eq!(state["navigationPending"], true);
+        let log = log.lock().unwrap().clone();
+        let method = |r: &Value| r["method"].as_str().unwrap_or("").to_string();
+        let handed = log.iter().position(|r| method(r) == "<handoff>").expect("handed off");
+        assert_eq!(log[handed]["target"], "A");
+        let disabled = log.iter().position(|r| method(r) == "Fetch.disable").expect("Fetch.disable");
+        assert!(handed < disabled);
     }
 
     /// Needs a running kernel: `MZ_LIVE_CDP_WS=ws://127.0.0.1:<port>/devtools/browser/<id>

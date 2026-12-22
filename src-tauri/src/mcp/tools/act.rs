@@ -70,7 +70,7 @@ pub struct NavigateInput {
     pub page_id: String,
     /// Full http(s) URL.
     pub url: String,
-    /// When to return: "load" (default, waits up to 15 s after the page responds), "domcontentloaded" or "none". "none" returns right after the navigation is sent (well under a second), without waiting for the server: `navigationPending: true`, `requestedUrl` = the address asked for, while `url` and `title` are still the page's current (old) ones (about:blank for a new tab) until the server responds. Downloads, network errors and HTTP auth prompts that come later are not reported; check with mz_browser_tabs / mz_browser_snapshot.
+    /// When to return: "load" (default, waits up to 15 s after the page responds), "domcontentloaded" or "none". "none" returns within about a second without waiting for the page to load, and always includes `requestedUrl` (the address asked for) and `navigationPending` (true unless the new page has already finished loading; `loaded` is its opposite). `url` and `title` are always a matching pair: if the server has not answered yet (new document not committed) both belong to the previous page (about:blank for a new tab); once the new document is committed, `url` is the new address and `title` is read from the new document ("" if it has no title yet, never the previous page's title). HTTP basic-auth prompts are cancelled as with "load", so a 401 page shows its body (`httpAuthCancelled: true` when this happened before returning; later prompts are cancelled too). Downloads and network errors that happen after returning are not reported; check with mz_browser_tabs / mz_browser_snapshot (snapshot waits for a pending navigation).
     #[serde(default)]
     pub wait: Option<String>,
 }
@@ -81,7 +81,7 @@ pub struct OpenTabInput {
     pub env_uuid: String,
     /// Full http(s) URL.
     pub url: String,
-    /// When to return: "load" (default), "domcontentloaded" or "none". "none" returns right after the navigation is sent (well under a second), without waiting for the server: `navigationPending: true`, `requestedUrl` = the address asked for, while `url` and `title` are still the page's current (old) ones (about:blank for a new tab) until the server responds. Downloads, network errors and HTTP auth prompts that come later are not reported; check with mz_browser_tabs / mz_browser_snapshot.
+    /// When to return: "load" (default), "domcontentloaded" or "none". "none" returns within about a second without waiting for the page to load, and always includes `requestedUrl` (the address asked for) and `navigationPending` (true unless the new page has already finished loading; `loaded` is its opposite). `url` and `title` are always a matching pair: if the server has not answered yet (new document not committed) both belong to the previous page (about:blank for a new tab); once the new document is committed, `url` is the new address and `title` is read from the new document ("" if it has no title yet, never the previous page's title). HTTP basic-auth prompts are cancelled as with "load", so a 401 page shows its body (`httpAuthCancelled: true` when this happened before returning; later prompts are cancelled too). Downloads and network errors that happen after returning are not reported; check with mz_browser_tabs / mz_browser_snapshot (snapshot waits for a pending navigation).
     #[serde(default)]
     pub wait: Option<String>,
 }
@@ -312,13 +312,13 @@ act_tool!(
     Navigate,
     NavigateInput,
     "mz_browser_navigate",
-    "Navigate an authorized page to an http(s) URL and wait for it to load (see `wait`). Returns the final URL after redirects and `loaded` (with wait \"none\": the old URL plus `navigationPending` and `requestedUrl`). Errors: DOWNLOAD_TRIGGERED (the URL is a file download; the page did not change), NAVIGATION_FAILED (network error; the tab shows the browser's error page, which can be read, navigated elsewhere or closed). HTTP basic-auth prompts are cancelled so the 401 page can be read (`httpAuthCancelled`). Works on error pages and blank tabs too."
+    "Navigate an authorized page to an http(s) URL and wait for it to load (see `wait`). Returns the final URL after redirects and `loaded` (with wait \"none\": also `navigationPending` and `requestedUrl`; `url`/`title` are the previous page's until the new one is committed). Errors: DOWNLOAD_TRIGGERED (the URL is a file download; the page did not change), NAVIGATION_FAILED (network error; the tab shows the browser's error page, which can be read, navigated elsewhere or closed). HTTP basic-auth prompts are cancelled so the 401 page can be read (`httpAuthCancelled`). Works on error pages and blank tabs too."
 );
 act_tool!(
     OpenTab,
     OpenTabInput,
     "mz_browser_open_tab",
-    "Open a new tab with an http(s) URL in an authorized running environment and wait for it to load like mz_browser_navigate. Returns the new page id and final URL (with wait \"none\": `url` is still about:blank, plus `navigationPending` and `requestedUrl`)."
+    "Open a new tab with an http(s) URL in an authorized running environment and wait for it to load like mz_browser_navigate. Returns the new page id and final URL (with wait \"none\": also `navigationPending` and `requestedUrl`; `url`/`title` stay about:blank until the new page is committed)."
 );
 act_tool!(
     CloseTab,

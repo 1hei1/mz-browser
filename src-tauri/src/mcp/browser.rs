@@ -282,7 +282,8 @@ pub(crate) async fn act(
         let mut conn = cdp::CdpConnection::connect(&endpoint)
             .await?
             .with_full_access(full_access)
-            .with_dialog_policy(policy);
+            .with_dialog_policy(policy)
+            .with_auth_handoff(dialogs::auth_handoff(env_uuid));
         let result = match op {
             ActOp::Navigate { page_id, url, wait } => {
                 cdp_act::navigate(&mut conn, origins, page_id, url, wait).await
