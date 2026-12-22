@@ -618,6 +618,26 @@ pub async fn dispatch_post(
             }
             .await
         }
+        // Fork 新增：URL / Cookie 所属的环境（MCP 授权列表检查用）
+        "environments/item-owner" => {
+            async {
+                let id = data
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .and_then(|id| i32::try_from(id).ok())
+                    .ok_or_else(|| "Invalid request payload: missing id".to_string())?;
+                let cookie = match data.get("kind").and_then(Value::as_str) {
+                    Some("cookie") => true,
+                    Some("url") => false,
+                    _ => return Err("Invalid request payload: kind must be url or cookie".to_string()),
+                };
+                let owner = crate::models::environments::environment_item_owner(&context.db, cookie, id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(json!({ "environment_uuid": owner.map(|uuid| uuid.to_string()) }))
+            }
+            .await
+        }
         "environments/passkeys/list" => {
             async {
                 let request: UuidRequest = payload(data)?;
@@ -1115,6 +1135,22 @@ mod tests {
         )
         .await;
         assert_eq!(filtered["total"], 1);
+
+        // Fork 新增：URL / Cookie 能查到所属环境（MCP 授权检查用）
+        let url_id = call(
+            &context,
+            "environments/urls/add",
+            json!({ "environment_uuid": environment, "url": "https://example.com/" }),
+        )
+        .await["id"]
+            .as_i64()
+            .unwrap();
+        let owner = call(&context, "environments/item-owner", json!({ "kind": "url", "id": url_id })).await;
+        assert_eq!(owner["environment_uuid"], environment.as_str());
+        let missing = call(&context, "environments/item-owner", json!({ "kind": "cookie", "id": 987654 })).await;
+        assert!(missing["environment_uuid"].is_null());
+        assert!(dispatch_post(&context, "environments/item-owner", &json!({ "kind": "x", "id": 1 })).await.unwrap().is_err());
+        call(&context, "environments/urls/delete", json!({ "id": url_id })).await;
 
         // 模板：由环境生成、再从模板创建环境
         let template = call(

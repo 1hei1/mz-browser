@@ -160,7 +160,7 @@ impl ToolBase for ListEnvironmentsTool {
     }
 
     fn description() -> Option<Cow<'static, str>> {
-        Some("List MZ指纹浏览器 environments with optional filters. page starts at 1, page_size 1-200 (default 20). `status` is the stored resource state (ready = kernel files ready); `runtime_status` is running / starting / stopping / stopped / error.".into())
+        Some("List MZ指纹浏览器 environments with optional filters. page starts at 1, page_size 1-200 (default 20). When the MCP authorized list is enforced for management (headless server with allowedEnvironmentUuids and without MZ_MCP_ALL_ENVIRONMENTS=1) only authorized environments are listed. `status` is the stored resource state (ready = kernel files ready); `runtime_status` is running / starting / stopping / stopped / error.".into())
     }
 }
 
@@ -186,21 +186,32 @@ impl AsyncTool<McpServer> for ListEnvironmentsTool {
         };
 
         let (page, page_size) = super::validate::pagination(param.page, param.page_size, 20)?;
-        let response = service
-            .bridge()
-            .list_environments(LocalApiListEnvironmentsRequest { page, page_size, filters })
-            .await?;
+        // Fork 修改：授权列表生效时只列授权环境（NEW-01）
+        let (details, total) = if service.config().access.restricts_environment_scope() {
+            super::scope::paginate_authorized(&service.config().access, page, page_size, |page, page_size| {
+                let filters = filters.clone();
+                async move {
+                    let response = service
+                        .bridge()
+                        .list_environments(LocalApiListEnvironmentsRequest { page, page_size, filters })
+                        .await?;
+                    Ok((response.items, response.total))
+                }
+            })
+            .await?
+        } else {
+            let response = service
+                .bridge()
+                .list_environments(LocalApiListEnvironmentsRequest { page, page_size, filters })
+                .await?;
+            (response.items, response.total)
+        };
 
-        let mut items: Vec<EnvironmentSummary> = response.items.into_iter().map(map_environment_detail).collect();
+        let mut items: Vec<EnvironmentSummary> = details.into_iter().map(map_environment_detail).collect();
         for item in &mut items {
             item.runtime_status = super::agent::runtime_status(service, &item.uuid).await.into();
         }
-        Ok(ListEnvironmentsOutput {
-            items,
-            total: response.total,
-            page: response.page,
-            page_size: response.page_size,
-        })
+        Ok(ListEnvironmentsOutput { items, total, page, page_size })
     }
 }
 
@@ -344,7 +355,11 @@ impl AsyncTool<McpServer> for BatchStartEnvironmentsTool {
         let mut items = Vec::new();
         let mut to_start = Vec::new();
         for env_uuid in env_uuids {
-            if let Err(error) = service.bridge().get_environment(&env_uuid).await {
+            // Fork 修改：授权列表以外的环境逐项报 ENVIRONMENT_NOT_AUTHORIZED（NEW-01）
+            if !service.config().access.manages_environment(&env_uuid) {
+                let error = super::scope::not_authorized(std::slice::from_ref(&env_uuid));
+                items.push(batch_error(env_uuid, &error));
+            } else if let Err(error) = service.bridge().get_environment(&env_uuid).await {
                 items.push(batch_error(env_uuid, &error));
             } else if super::agent::runtime_status(service, &env_uuid).await == "running" {
                 items.push(BatchEnvironmentActionItem { env_uuid, success: true, error: None, error_code: None, already: Some(true) });
@@ -386,7 +401,11 @@ impl AsyncTool<McpServer> for BatchStopEnvironmentsTool {
         let mut items = Vec::new();
         let mut to_stop = Vec::new();
         for env_uuid in env_uuids {
-            if let Err(error) = service.bridge().get_environment(&env_uuid).await {
+            // Fork 修改：授权列表以外的环境逐项报 ENVIRONMENT_NOT_AUTHORIZED（NEW-01）
+            if !service.config().access.manages_environment(&env_uuid) {
+                let error = super::scope::not_authorized(std::slice::from_ref(&env_uuid));
+                items.push(batch_error(env_uuid, &error));
+            } else if let Err(error) = service.bridge().get_environment(&env_uuid).await {
                 items.push(batch_error(env_uuid, &error));
             } else if super::agent::runtime_status(service, &env_uuid).await == "stopped" {
                 items.push(BatchEnvironmentActionItem { env_uuid, success: true, error: None, error_code: None, already: Some(true) });

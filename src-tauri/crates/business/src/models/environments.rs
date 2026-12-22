@@ -1632,6 +1632,17 @@ pub async fn delete_environment_cookie(pool: &Pool<Db>, cookie_id: i32) -> Resul
     Ok(())
 }
 
+/// Fork 新增：环境 URL / Cookie 属于哪个环境（MCP 授权列表检查用）。不存在时返回 None。
+pub async fn environment_item_owner(pool: &Pool<Db>, cookie: bool, id: i32) -> Result<Option<Uuid>, Error> {
+    let statement = if cookie {
+        "SELECT environment_uuid FROM environment_cookies WHERE id = $1"
+    } else {
+        "SELECT environment_uuid FROM environment_urls WHERE id = $1"
+    };
+    let owner: Option<Uuid> = sqlx::query_scalar(statement).bind(id).fetch_optional(pool).await?;
+    Ok(owner)
+}
+
 /// 清空环境的所有 Cookies
 pub async fn clear_environment_cookies(pool: &Pool<Db>, env_uuid: Uuid) -> Result<u64, Error> {
     let result = sqlx::query(

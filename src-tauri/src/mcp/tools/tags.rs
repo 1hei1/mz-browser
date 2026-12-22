@@ -90,9 +90,15 @@ impl AsyncTool<McpServer> for ListTagsTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let items = service.bridge().list_tags().await?;
-        Ok(ListTagsOutput {
-            items: items.into_iter().map(map_tag).collect(),
-        })
+        let mut items: Vec<_> = items.into_iter().map(map_tag).collect();
+        // Fork 修改：授权列表生效时环境数只数授权环境（NEW-01）
+        if let Some(authorized) = super::scope::authorized_details(service).await? {
+            for item in &mut items {
+                let count = authorized.iter().filter(|d| d.tags.iter().any(|t| t.uuid == item.uuid)).count();
+                item.environments_count = Some(count as i32);
+            }
+        }
+        Ok(ListTagsOutput { items })
     }
 }
 

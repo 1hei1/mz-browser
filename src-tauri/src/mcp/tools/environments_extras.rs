@@ -201,6 +201,9 @@ pub struct EnvironmentMutationOutput {
     pub uuids: Option<Vec<String>>,
     pub id: Option<i32>,
     pub data: Option<Value>,
+    /// Fork 新增：新建的环境能否通过 MCP 使用（授权列表生效时为 false，要先加进授权列表）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub authorized: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -365,7 +368,7 @@ environment_uuid_tool!(
     CreateEnvironmentInput,
     EnvironmentMutationOutput,
     "mz_create_environment",
-    "Create a MZ指纹浏览器 environment.",
+    "Create a MZ指纹浏览器 environment. On a headless server that enforces the MCP authorized list (allowedEnvironmentUuids set, MZ_MCP_ALL_ENVIRONMENTS not 1) the new environment is NOT authorized: it is not listed and cannot be started, changed or used by page tools over MCP until its uuid is added to the list. `authorized` in the result says whether it is usable.",
     |service, param| {
         if param.name.trim().is_empty() {
             return Err(McpToolError::invalid_params("name is required"));
@@ -387,12 +390,19 @@ environment_uuid_tool!(
             }))
             .await?;
 
+        let uuid = extract_uuid(&data);
+        let access = &service.config().access;
+        // Fork 新增：授权列表生效时新环境不在列表里，MCP 用不了它（NEW-01）
+        let authorized = access
+            .restricts_environment_scope()
+            .then(|| uuid.as_deref().is_some_and(|id| access.authorizes_environment(id)));
         Ok(EnvironmentMutationOutput {
             success: true,
-            uuid: extract_uuid(&data),
+            uuid,
             uuids: None,
             id: extract_id(&data),
             data: Some(data),
+            authorized,
         })
     }
 );
@@ -433,6 +443,7 @@ environment_uuid_tool!(
             uuids: None,
             id: None,
             data: None,
+            authorized: None,
         })
     }
 );
@@ -474,20 +485,32 @@ environment_uuid_tool!(
     |service, param| {
         let (page, page_size) = super::validate::pagination(param.page, param.page_size, 20)?;
         let filters = list_environment_filters(param.keyword, param.group_uuid, param.tag_uuids);
-        let response = service
-            .bridge()
-            .list_recycle_bin_environments(LocalApiListEnvironmentsRequest {
-                page,
-                page_size,
-                filters,
+        // Fork 修改：授权列表生效时只列授权环境（NEW-01）
+        let (items, total) = if service.config().access.restricts_environment_scope() {
+            super::scope::paginate_authorized(&service.config().access, page, page_size, |page, page_size| {
+                let filters = filters.clone();
+                async move {
+                    let response = service
+                        .bridge()
+                        .list_recycle_bin_environments(LocalApiListEnvironmentsRequest { page, page_size, filters })
+                        .await?;
+                    Ok((response.items, response.total))
+                }
             })
-            .await?;
+            .await?
+        } else {
+            let response = service
+                .bridge()
+                .list_recycle_bin_environments(LocalApiListEnvironmentsRequest { page, page_size, filters })
+                .await?;
+            (response.items, response.total)
+        };
 
         Ok(ListRecycleBinEnvironmentsOutput {
-            items: response.items.into_iter().map(map_environment_detail).collect(),
-            total: response.total,
-            page: response.page,
-            page_size: response.page_size,
+            items: items.into_iter().map(map_environment_detail).collect(),
+            total,
+            page,
+            page_size,
         })
     }
 );
@@ -500,6 +523,8 @@ environment_uuid_tool!(
     "Restore a deleted MZ指纹浏览器 environment from the recycle bin.",
     |service, param| {
         let env_uuid = require_env_uuid(&param.env_uuid)?;
+        // Fork 修改：不在回收站里的环境报错（之前静默成功，NEW-02）
+        require_in_recycle_bin(service, std::slice::from_ref(&env_uuid)).await?;
         service.bridge().restore_environment(&env_uuid).await?;
 
         Ok(success_uuid_output(env_uuid))
@@ -514,6 +539,7 @@ environment_uuid_tool!(
     "Restore multiple deleted MZ指纹浏览器 environments from the recycle bin.",
     |service, param| {
         let env_uuids = require_env_uuids(param.env_uuids)?;
+        require_in_recycle_bin(service, &env_uuids).await?;
         service.bridge().batch_restore_environments(env_uuids.clone()).await?;
 
         Ok(success_uuids_output(env_uuids))
@@ -528,6 +554,8 @@ environment_uuid_tool!(
     "Permanently delete an environment from the recycle bin.",
     |service, param| {
         let env_uuid = require_env_uuid(&param.env_uuid)?;
+        // Fork 修改：不在回收站里的环境报错（之前静默成功，NEW-02）
+        require_in_recycle_bin(service, std::slice::from_ref(&env_uuid)).await?;
         service.bridge().permanent_delete_environment(&env_uuid).await?;
 
         Ok(success_uuid_output(env_uuid))
@@ -542,6 +570,7 @@ environment_uuid_tool!(
     "Permanently delete multiple environments from the recycle bin.",
     |service, param| {
         let env_uuids = require_env_uuids(param.env_uuids)?;
+        require_in_recycle_bin(service, &env_uuids).await?;
         service.bridge().batch_permanent_delete_environments(env_uuids.clone()).await?;
 
         Ok(success_uuids_output(env_uuids))
@@ -756,6 +785,7 @@ environment_uuid_tool!(
             uuids: None,
             id: extract_id(&data),
             data: Some(data),
+            authorized: None,
         })
     }
 );
@@ -770,6 +800,7 @@ environment_uuid_tool!(
         if param.id <= 0 {
             return Err(McpToolError::invalid_params("id must be greater than 0"));
         }
+        super::scope::require_item_owner(service, "url", param.id).await?;
         service.bridge().delete_environment_url(param.id).await?;
 
         Ok(EnvironmentMutationOutput {
@@ -778,6 +809,7 @@ environment_uuid_tool!(
             uuids: None,
             id: Some(param.id),
             data: None,
+            authorized: None,
         })
     }
 );
@@ -845,6 +877,7 @@ environment_uuid_tool!(
             uuids: None,
             id: extract_id(&data),
             data: Some(data),
+            authorized: None,
         })
     }
 );
@@ -859,6 +892,7 @@ environment_uuid_tool!(
         if param.id <= 0 {
             return Err(McpToolError::invalid_params("id must be greater than 0"));
         }
+        super::scope::require_item_owner(service, "cookie", param.id).await?;
         service.bridge().delete_environment_cookie(param.id).await?;
 
         Ok(EnvironmentMutationOutput {
@@ -867,6 +901,7 @@ environment_uuid_tool!(
             uuids: None,
             id: Some(param.id),
             data: None,
+            authorized: None,
         })
     }
 );
@@ -1009,6 +1044,36 @@ fn list_environment_filters(
     }
 }
 
+/// Fork 新增：恢复 / 彻底删除只针对回收站里的环境。不存在 → ENV_NOT_FOUND；
+/// 还没删除（不在回收站）→ ENV_NOT_IN_RECYCLE_BIN。
+async fn require_in_recycle_bin(service: &McpServer, env_uuids: &[String]) -> Result<(), McpToolError> {
+    let mut deleted = std::collections::HashSet::new();
+    let mut page = 1;
+    loop {
+        let response = service
+            .bridge()
+            .list_recycle_bin_environments(LocalApiListEnvironmentsRequest { page, page_size: 200, filters: None })
+            .await?;
+        let count = response.items.len() as i64;
+        deleted.extend(response.items.into_iter().map(|item| item.environment.uuid));
+        if env_uuids.iter().all(|id| deleted.contains(id)) || count < 200 || page * 200 >= response.total || page >= 500 {
+            break;
+        }
+        page += 1;
+    }
+    let missing: Vec<&String> = env_uuids.iter().filter(|id| !deleted.contains(*id)).collect();
+    let Some(first) = missing.first() else { return Ok(()) };
+    let details = serde_json::json!({ "env_uuids": missing });
+    if service.bridge().get_environment(first).await.is_ok() {
+        return Err(McpToolError::coded(
+            "ENV_NOT_IN_RECYCLE_BIN",
+            "Environment is not in the recycle bin (delete it first)",
+        )
+        .with_details(details));
+    }
+    Err(McpToolError::coded("ENV_NOT_FOUND", "Environment not found").with_details(details))
+}
+
 fn success_uuid_output(uuid: String) -> EnvironmentMutationOutput {
     EnvironmentMutationOutput {
         success: true,
@@ -1016,6 +1081,7 @@ fn success_uuid_output(uuid: String) -> EnvironmentMutationOutput {
         uuids: None,
         id: None,
         data: None,
+        authorized: None,
     }
 }
 
@@ -1026,6 +1092,7 @@ fn success_uuids_output(uuids: Vec<String>) -> EnvironmentMutationOutput {
         uuids: Some(uuids),
         id: None,
         data: None,
+        authorized: None,
     }
 }
 

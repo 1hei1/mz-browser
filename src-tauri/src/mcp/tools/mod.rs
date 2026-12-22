@@ -6,6 +6,7 @@ pub mod environments_extras;
 pub mod groups;
 pub mod proxies;
 pub mod rpa;
+pub(crate) mod scope;
 pub mod tags;
 pub mod validate;
 
@@ -18,8 +19,9 @@ use rmcp::{
         router::tool::ToolRoute,
         tool::{DynCallToolHandler, ToolCallContext},
     },
-    model::{CallToolResult, Content, ToolAnnotations},
+    model::{CallToolResult, Content, JsonObject, ToolAnnotations},
 };
+use serde_json::Value;
 
 use crate::mcp::{
     config::McpConfig,
@@ -84,24 +86,105 @@ pub(crate) fn annotations_for(name: &str) -> ToolAnnotations {
 fn finish(mut route: ToolRoute<McpServer>) -> ToolRoute<McpServer> {
     route.attr.annotations = Some(annotations_for(&route.attr.name));
     let inner = route.call.clone();
-    ToolRoute::new_dyn(route.attr, catch_errors(inner))
+    let schema = route.attr.input_schema.clone();
+    ToolRoute::new_dyn(route.attr, catch_errors(inner, schema))
 }
 
 fn catch_errors(
     inner: Arc<DynCallToolHandler<McpServer>>,
+    schema: Arc<JsonObject>,
 ) -> impl for<'a> Fn(ToolCallContext<'a, McpServer>) -> BoxFuture<'a, Result<CallToolResult, ErrorData>>
 + Send
 + Sync
 + 'static {
     move |context| {
+        // Fork 新增：授权列表以外的环境统一在这里拒绝（NEW-01）
+        if let Some(error) =
+            scope::scope_violation(&context.service.config().access, &context.name, context.arguments.as_ref())
+        {
+            return Box::pin(async move { Ok(error_result(&error.into())) });
+        }
+        let arguments = context.arguments.clone();
+        let schema = schema.clone();
         let call = inner(context);
         Box::pin(async move {
             match call.await {
                 Ok(result) => Ok(result),
-                Err(error) => Ok(error_result(&error)),
+                Err(error) => match describe_type_error(&error, &schema, arguments.as_ref()) {
+                    Some(message) => Ok(error_result(&McpToolError::coded("INVALID_PARAMS", message).into())),
+                    None => Ok(error_result(&error)),
+                },
             }
         })
     }
+}
+
+/// Fork 新增：参数类型错误（serde 的 `invalid type: integer 123, expected a string`）说清是哪个参数：
+/// `Invalid parameter <field>: expected string`。只看顶层参数和数组元素。
+fn describe_type_error(error: &ErrorData, schema: &JsonObject, args: Option<&JsonObject>) -> Option<String> {
+    if error.code != rmcp::model::ErrorCode::INVALID_PARAMS
+        || error.data.as_ref().is_some_and(|data| data.get(ERROR_MARKER).is_some())
+        || !(error.message.contains("invalid type") || error.message.contains("invalid value"))
+    {
+        return None;
+    }
+    let properties = schema.get("properties")?.as_object()?;
+    for (field, value) in args? {
+        let Some(property) = properties.get(field) else { continue };
+        let Some(expected) = schema_types(property, schema) else { continue };
+        if !expected.iter().any(|t| type_matches(t, value)) {
+            return Some(format!("Invalid parameter {field}: expected {}", describe_types(&expected)));
+        }
+        if let (Value::Array(items), Some(item_schema)) = (value, property.get("items")) {
+            if let Some(item_types) = schema_types(item_schema, schema) {
+                if items.iter().any(|item| !item_types.iter().any(|t| type_matches(t, item))) {
+                    return Some(format!(
+                        "Invalid parameter {field}: expected an array of {}",
+                        describe_types(&item_types)
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 属性允许的 JSON 类型；不限类型时返回 None。
+fn schema_types(property: &Value, root: &JsonObject) -> Option<Vec<String>> {
+    match property.get("type") {
+        Some(Value::String(t)) => return Some(vec![t.clone()]),
+        Some(Value::Array(types)) => return Some(types.iter().filter_map(Value::as_str).map(str::to_string).collect()),
+        _ => {}
+    }
+    if let Some(reference) = property.get("$ref").and_then(Value::as_str) {
+        let name = reference.rsplit('/').next()?;
+        let defs = root.get("$defs").or_else(|| root.get("definitions"))?;
+        return schema_types(defs.get(name)?, root).or_else(|| Some(vec!["object".into()]));
+    }
+    let variants = property.get("anyOf").or_else(|| property.get("oneOf"))?.as_array()?;
+    let mut types = Vec::new();
+    for variant in variants {
+        types.extend(schema_types(variant, root)?);
+    }
+    Some(types)
+}
+
+fn type_matches(expected: &str, value: &Value) -> bool {
+    match expected {
+        "string" => value.is_string(),
+        "integer" => value.is_i64() || value.is_u64(),
+        "number" => value.is_number(),
+        "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "null" => value.is_null(),
+        _ => true,
+    }
+}
+
+fn describe_types(types: &[String]) -> String {
+    let named: Vec<&str> = types.iter().map(String::as_str).filter(|t| *t != "null").collect();
+    if named.is_empty() { "null".into() } else { named.join(" or ") }
 }
 
 /// 工具出错时的结果：`{"error":{"code","message",...}}`，`isError: true`。
@@ -214,6 +297,37 @@ mod tests {
         }
         let shot = routes(&all).into_iter().find(|r| r.attr.name == "mz_browser_screenshot").unwrap();
         assert!(shot.attr.output_schema.is_some());
+    }
+
+    #[test]
+    fn type_errors_name_the_parameter() {
+        let schema: JsonObject = serde_json::from_value(serde_json::json!({
+            "type": "object",
+            "properties": {
+                "env_uuid": { "type": "string" },
+                "page": { "type": ["integer", "null"], "format": "int64" },
+                "env_uuids": { "type": "array", "items": { "type": "string" } },
+                "config": { "anyOf": [{ "$ref": "#/$defs/Config" }, { "type": "null" }] },
+                "any": true
+            },
+            "$defs": { "Config": { "type": "object" } }
+        }))
+        .unwrap();
+        let error = ErrorData::invalid_params("failed to deserialize parameters: invalid type: integer `123`, expected a string", None);
+        let check = |args: Value| {
+            describe_type_error(&error, &schema, args.as_object())
+        };
+        assert_eq!(check(serde_json::json!({ "env_uuid": 123 })).unwrap(), "Invalid parameter env_uuid: expected string");
+        assert_eq!(check(serde_json::json!({ "env_uuid": "a", "page": "1" })).unwrap(), "Invalid parameter page: expected integer");
+        assert_eq!(
+            check(serde_json::json!({ "env_uuids": ["a", 1] })).unwrap(),
+            "Invalid parameter env_uuids: expected an array of string"
+        );
+        assert_eq!(check(serde_json::json!({ "config": "x" })).unwrap(), "Invalid parameter config: expected object");
+        assert!(check(serde_json::json!({ "page": null, "any": 5, "config": {} })).is_none());
+        // 其他错误不改
+        let other = ErrorData::invalid_params("failed to deserialize parameters: missing field `env_uuid`", None);
+        assert!(describe_type_error(&other, &schema, serde_json::json!({}).as_object()).is_none());
     }
 
     #[test]

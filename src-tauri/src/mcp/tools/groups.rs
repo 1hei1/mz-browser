@@ -90,9 +90,15 @@ impl AsyncTool<McpServer> for ListGroupsTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let response = service.bridge().list_groups().await?;
-        Ok(ListGroupsOutput {
-            items: response.items.into_iter().map(map_group).collect(),
-        })
+        let mut items: Vec<_> = response.items.into_iter().map(map_group).collect();
+        // Fork 修改：授权列表生效时环境数只数授权环境（NEW-01）
+        if let Some(authorized) = super::scope::authorized_details(service).await? {
+            for item in &mut items {
+                let count = authorized.iter().filter(|d| d.group.as_ref().is_some_and(|g| g.uuid == item.uuid)).count();
+                item.environments_count = Some(count as i64);
+            }
+        }
+        Ok(ListGroupsOutput { items })
     }
 }
 

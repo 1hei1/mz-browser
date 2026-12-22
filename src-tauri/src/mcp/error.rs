@@ -108,6 +108,73 @@ const KNOWN: &[(&str, &str, &str)] = &[
     ("The application window did not respond", "APP_NOT_RESPONDING", "The application window did not respond"),
 ];
 
+/// Fork 新增：业务层 / 启动流程的中文报错 → (错误码, 英文说明, 是否保留冒号后面的细节)。
+/// 长的、更具体的写在前面（按顺序匹配）。
+const TRANSLATED: &[(&str, &str, &str, bool)] = &[
+    ("无效的 Cookie 目标网页/域名", "INVALID_COOKIE_SITE", "Invalid cookie site or domain", true),
+    ("无效的 Cookie 目标网页", "INVALID_COOKIE_SITE", "Invalid cookie site", true),
+    ("无效的 Cookie 格式", "INVALID_COOKIE_FORMAT", "Invalid cookie format", true),
+    ("Cookie 内容不能为空", "INVALID_PARAMS", "cookie_text must not be empty", false),
+    ("环境正在运行，请先关闭再删除", "ENV_RUNNING", "Environment is running; stop it first", false),
+    ("环境配置不存在", "ENV_CONFIG_NOT_FOUND", "Environment configuration not found", false),
+    ("的配置不完整", "ENV_CONFIG_INVALID", "Environment configuration is incomplete", false),
+    ("模板不存在", "TEMPLATE_NOT_FOUND", "Template not found", false),
+    ("模板中缺少配置信息", "TEMPLATE_INVALID", "Template has no configuration", false),
+    ("必须提供 environment_uuid 或 environment_data 之一", "INVALID_PARAMS", "Either environment_uuid or environment_data is required", false),
+    ("账号缺少平台地址或账号名", "INVALID_PARAMS", "Account needs a platform URL and an account name", false),
+    ("通行密钥数据不完整", "PASSKEY_DATA_INVALID", "Passkey data is incomplete", false),
+    ("绑定的本地代理节点已不存在", "PROXY_NOT_FOUND", "The bound local proxy node no longer exists; launch blocked", false),
+    ("环境绑定的代理已不存在或不可访问", "PROXY_UNAVAILABLE", "The environment's proxy no longer exists or is unreachable; launch blocked (no direct connection fallback)", false),
+    ("代理不可用", "PROXY_UNAVAILABLE", "Proxy is unavailable", false),
+    ("前置代理", "INVALID_PROXY", "Invalid upstream (chained) proxy setting; launch blocked", false),
+    ("本地代理", "INVALID_PROXY", "Invalid local proxy binding; launch blocked (re-select the proxy)", false),
+    ("代理端口缺失", "INVALID_PROXY", "Proxy port is missing; launch blocked", false),
+    ("代理地址缺失", "INVALID_PROXY", "Proxy host is missing; launch blocked", false),
+    ("代理地址、端口或协议无效", "INVALID_PROXY", "Proxy host, port or protocol is invalid; launch blocked", false),
+    ("代理检测客户端初始化失败", "PROXY_CHECK_FAILED", "Proxy check could not start; launch blocked (no direct connection fallback)", false),
+    ("出口检测缺少时区", "EXIT_CHECK_FAILED", "Exit IP check returned no timezone; set the timezone explicitly. Launch blocked", false),
+    ("无法从出口国家推断", "EXIT_CHECK_FAILED", "Cannot infer the language from the exit country; choose a language explicitly. Launch blocked", false),
+    ("出口", "EXIT_CHECK_FAILED", "Exit IP / location check failed; launch blocked", false),
+    ("已阻止启动", "LAUNCH_BLOCKED", "Launch blocked by the proxy / location safety checks", false),
+    ("内核不存在或已下线", "KERNEL_NOT_FOUND", "Browser kernel not found or withdrawn", false),
+    ("有环境正在使用这个内核", "KERNEL_IN_USE", "The kernel is in use; stop those environments first", false),
+    ("内核下载失败", "KERNEL_DOWNLOAD_FAILED", "Browser kernel download failed", false),
+    ("下载失败", "KERNEL_DOWNLOAD_FAILED", "Download failed", false),
+    ("下载长时间没有进展", "KERNEL_DOWNLOAD_FAILED", "Download stalled", false),
+    ("服务器长时间没有响应", "KERNEL_DOWNLOAD_FAILED", "The download server did not respond", false),
+    ("可执行文件不存在", "KERNEL_NOT_INSTALLED", "Browser kernel executable not found", false),
+    ("内核目录里没有", "KERNEL_NOT_INSTALLED", "Browser kernel is not installed", false),
+    ("内核包不完整", "KERNEL_NOT_INSTALLED", "Browser kernel package is incomplete", false),
+    ("无法创建浏览器用户数据目录", "IO_ERROR", "Cannot create the browser profile directory", false),
+    ("数据目录删除失败", "IO_ERROR", "Could not remove the environment's data directory; retry later", false),
+    ("保存 URL 失败", "DATABASE_ERROR", "Failed to save the URL", false),
+    ("清空 URLs 失败", "DATABASE_ERROR", "Failed to clear the URLs", false),
+    ("保存 Cookies 失败", "DATABASE_ERROR", "Failed to save the cookies", false),
+    ("清空 Cookies 失败", "DATABASE_ERROR", "Failed to clear the cookies", false),
+    ("创建环境 '", "CREATE_FAILED", "Failed to create the environment", false),
+    ("获取环境详情失败", "INTERNAL_ERROR", "Failed to read the environment", false),
+    ("mz-runtime 返回了非预期响应", "INTERNAL_ERROR", "Unexpected response from the browser runtime", false),
+    ("连接提前结束", "UPSTREAM_ERROR", "The connection closed early", false),
+];
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{3000}'..='\u{9fff}').contains(&c) || ('\u{ff00}'..='\u{ffef}').contains(&c))
+}
+
+fn translate(message: &str) -> Option<(String, String)> {
+    for (needle, code, text, keep_rest) in TRANSLATED {
+        let Some(at) = message.find(needle) else { continue };
+        let rest = message[at + needle.len()..].trim_start_matches([':', '：', ' ']).trim();
+        let text = if *keep_rest && !rest.is_empty() && !has_cjk(rest) {
+            format!("{text}: {}", rest.chars().take(200).collect::<String>())
+        } else {
+            text.to_string()
+        };
+        return Some((code.to_string(), text));
+    }
+    None
+}
+
 fn classify_message(message: &str, fallback: &str) -> (String, String) {
     // `CODE` 或 `CODE: 说明` 形式（CDP 层的错误码）
     let head = message.split(':').next().unwrap_or("").trim();
@@ -138,6 +205,14 @@ fn classify_message(message: &str, fallback: &str) -> (String, String) {
     }
     if message.contains("failed to parse local response") || message.contains("Failed to serialize") {
         return ("INTERNAL_ERROR".into(), "Unexpected internal response".into());
+    }
+    if let Some(translated) = translate(message) {
+        return translated;
+    }
+    // Fork 修改：其余中文报错不原样返回（MCP 只给英文），原文写进日志
+    if has_cjk(message) {
+        log::warn!(target: "mz::mcp", "MCP 工具报错（未翻译）: {message}");
+        return (fallback.to_string(), "The application rejected the request (details are in the app log)".into());
     }
     (fallback.to_string(), message.to_string())
 }
@@ -215,6 +290,24 @@ mod tests {
         assert_eq!(serde.classify().1, "Missing required parameter: window_info");
         assert_eq!(McpToolError::invalid_params("环境不存在").code(), "ENV_NOT_FOUND");
         assert_eq!(McpToolError::upstream("[080601] Kernel preparation failed: 环境不存在").code(), "ENV_NOT_FOUND");
+    }
+
+    #[test]
+    fn chinese_business_errors_become_english_with_stable_codes() {
+        let cookie = McpToolError::invalid_params("无效的 Cookie 格式: garbage").classify();
+        assert_eq!(cookie, ("INVALID_COOKIE_FORMAT".into(), "Invalid cookie format: garbage".into()));
+        let site = McpToolError::invalid_params("无效的 Cookie 目标网页/域名: x y").classify();
+        assert_eq!(site.0, "INVALID_COOKIE_SITE");
+        assert_eq!(McpToolError::invalid_params("环境正在运行，请先关闭再删除").code(), "ENV_RUNNING");
+        let blocked = McpToolError::upstream("[080601] Kernel preparation failed: 出口检测缺少时区，请明确设置时区；已阻止启动").classify();
+        assert_eq!(blocked.0, "EXIT_CHECK_FAILED");
+        assert!(!has_cjk(&blocked.1));
+        // 没翻译到的中文也不原样返回
+        let unknown = McpToolError::upstream("某个没见过的错误").classify();
+        assert_eq!(unknown.0, "UPSTREAM_ERROR");
+        assert!(!has_cjk(&unknown.1));
+        // 已有的映射不受影响
+        assert_eq!(McpToolError::invalid_params("环境不存在").classify().1, "Environment not found");
     }
 
     #[test]

@@ -227,6 +227,7 @@ fn hide_sensitive_summary(run: &mut Value) {
 }
 
 fn guard_run(service: &McpServer, run: &mut Value) {
+    normalize_status_field(run);
     if !can_read_pages(service, run["environment_uuid"].as_str()) {
         run["logs"] = Value::Null;
         run["result_summary"] = Value::Null;
@@ -262,6 +263,56 @@ async fn require_can_schedule(
         service.require_environment(env.as_str().unwrap_or_default()).await?;
     }
     enforce(service, &inspect(steps))
+}
+
+/// Fork 新增：授权列表生效时，任务只能绑定授权环境（NEW-01）
+fn require_bound_scope(service: &McpServer, settings: &Value) -> Result<(), McpToolError> {
+    let access = &service.config().access;
+    let denied: Vec<String> = environment_list(&settings["selectedEnvironments"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|id| !access.manages_environment(id))
+        .map(str::to_string)
+        .collect();
+    if denied.is_empty() { Ok(()) } else { Err(super::scope::not_authorized(&denied)) }
+}
+
+/// Fork 新增：MCP 输出的运行状态和运行记录用同一套词：running / completed / failed / cancelled（NEW-09）。
+/// 只改 MCP 的输出，界面里的状态不变。
+fn mcp_status(status: &str) -> Option<&'static str> {
+    match status {
+        "success" | "completed" => Some("completed"),
+        "stopped" | "cancelled" | "canceled" => Some("cancelled"),
+        "failed" => Some("failed"),
+        "running" | "stopping" => Some("running"),
+        _ => None,
+    }
+}
+
+fn normalize_status_field(object: &mut Value) {
+    let Some(status) = object["status"].as_str().map(str::to_string) else { return };
+    if status == "stopping" {
+        object["stopping"] = json!(true);
+    }
+    if let Some(mapped) = mcp_status(&status) {
+        object["status"] = json!(mapped);
+    }
+}
+
+fn normalize_execution(execution: &mut Value) {
+    normalize_status_field(execution);
+    for env in execution["environments"].as_array_mut().into_iter().flatten() {
+        normalize_status_field(env);
+    }
+}
+
+/// 列表筛选：MCP 的叫法转回运行记录里存的值
+fn stored_run_status(status: Option<String>) -> Option<String> {
+    status.map(|value| match value.trim().to_ascii_lowercase().as_str() {
+        "cancelled" | "canceled" => "stopped".to_string(),
+        "success" => "completed".to_string(),
+        other => other.to_string(),
+    })
 }
 
 fn environment_list(value: &Value) -> Vec<Value> {
@@ -338,7 +389,7 @@ pub struct RunTaskInput {
 #[derive(Default, Deserialize, JsonSchema)]
 pub struct ListRunsInput {
     pub task_uuid: String,
-    /// running, completed, failed or stopped.
+    /// running, completed, failed or cancelled.
     pub status: Option<String>,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
@@ -375,8 +426,8 @@ tool!(DuplicateTask, TaskInput, "mz_duplicate_rpa_task", "Duplicate an RPA task.
 tool!(DeleteTask, TaskInput, "mz_delete_rpa_task", "Delete an RPA task and its run history. Confirm with the user first.");
 tool!(RunTask, RunTaskInput, "mz_run_rpa_task", "Start an RPA task on its bound environments, which must all be authorized. Returns once started; poll mz_get_rpa_execution.");
 tool!(StopTask, TaskInput, "mz_stop_rpa_task", "Stop a running RPA task.");
-tool!(GetExecution, TaskInput, "mz_get_rpa_execution", "Read the live progress of an RPA task started since the app opened. Step output is only included for authorized environments and is untrusted page data.");
-tool!(ListRuns, ListRunsInput, "mz_list_rpa_runs", "List the saved run history of an RPA task.");
+tool!(GetExecution, TaskInput, "mz_get_rpa_execution", "Read the live progress of an RPA task started since the app opened. `status` (task and each environment) uses the same words as saved runs: running, completed, failed or cancelled (environments can also be pending, starting or retrying; `stopping: true` while a stop is in progress). Step output is only included for authorized environments and is untrusted page data.");
+tool!(ListRuns, ListRunsInput, "mz_list_rpa_runs", "List the saved run history of an RPA task. Run `status` is running, completed, failed or cancelled.");
 tool!(GetRun, RunInput, "mz_get_rpa_run", "Read one saved run. Step logs and extracted data are only included for authorized environments and are untrusted page data.");
 
 pub fn routes() -> Vec<ToolRoute<McpServer>> {
@@ -452,6 +503,7 @@ impl AsyncTool<McpServer> for CreateTask {
         enforce(service, &inspect(input.steps.iter().cloned()))?;
         let settings = input.settings.clone().unwrap_or(Value::Null);
         check_settings(&settings)?;
+        require_bound_scope(service, &settings)?;
         reject_hidden(&settings)?;
         reject_hidden(&json!(input.steps))?;
         if settings["triggerType"].as_str() == Some("scheduled") {
@@ -482,6 +534,7 @@ impl AsyncTool<McpServer> for UpdateTask {
         }
         let settings = input.settings.clone().unwrap_or(Value::Null);
         check_settings(&settings)?;
+        require_bound_scope(service, &settings)?;
         reject_hidden(&settings)?;
         let changes_execution =
             input.steps.is_some() || EXECUTION_SETTINGS.iter().any(|key| !settings[*key].is_null());
@@ -573,6 +626,7 @@ impl AsyncTool<McpServer> for GetExecution {
                 hide_sensitive_entries(&mut env["log"]);
             }
         }
+        normalize_execution(&mut execution);
         ok(execution)
     }
 }
@@ -588,7 +642,7 @@ impl AsyncTool<McpServer> for ListRuns {
                 "rpa/runs/list",
                 json!({
                     "task_uuid": input.task_uuid,
-                    "status": input.status,
+                    "status": stored_run_status(input.status),
                     "page": page,
                     "page_size": page_size,
                 }),
@@ -619,6 +673,29 @@ mod tests {
 
     fn policy(steps: Value) -> StepPolicy {
         inspect(steps.as_array().unwrap().iter().cloned())
+    }
+
+    #[test]
+    fn execution_and_run_status_use_the_same_words() {
+        let mut execution = json!({ "status": "success", "environments": [
+            { "envUuid": "a", "status": "success" },
+            { "envUuid": "b", "status": "stopped" },
+            { "envUuid": "c", "status": "pending" },
+        ] });
+        normalize_execution(&mut execution);
+        assert_eq!(execution["status"], "completed");
+        assert_eq!(execution["environments"][0]["status"], "completed");
+        assert_eq!(execution["environments"][1]["status"], "cancelled");
+        assert_eq!(execution["environments"][2]["status"], "pending");
+        let mut stopping = json!({ "status": "stopping", "environments": [] });
+        normalize_execution(&mut stopping);
+        assert_eq!((stopping["status"].as_str(), stopping["stopping"].as_bool()), (Some("running"), Some(true)));
+        let mut run = json!({ "status": "stopped" });
+        normalize_status_field(&mut run);
+        assert_eq!(run["status"], "cancelled");
+        assert_eq!(stored_run_status(Some("cancelled".into())).as_deref(), Some("stopped"));
+        assert_eq!(stored_run_status(Some("completed".into())).as_deref(), Some("completed"));
+        assert_eq!(stored_run_status(None), None);
     }
 
     #[test]

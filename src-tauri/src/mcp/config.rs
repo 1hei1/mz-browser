@@ -37,6 +37,9 @@ pub struct McpConfig {
     /// 无界面服务器模式（MZ_HEADLESS）下由环境变量打开：页面工具可访问所有环境。不保存。
     #[serde(skip)]
     pub allow_all_environments: bool,
+    /// Fork 新增：无界面服务器模式下授权列表同样限制管理工具（针对单个环境的工具、环境列表）。不保存。
+    #[serde(skip)]
+    pub scope_manage_tools: bool,
 }
 
 impl Default for McpConfig {
@@ -51,6 +54,7 @@ impl Default for McpConfig {
             full_page_access_enabled: false,
             auto_start: false,
             allow_all_environments: false,
+            scope_manage_tools: false,
         }
     }
 }
@@ -60,6 +64,16 @@ impl McpConfig {
         self.enabled
             && (self.allow_all_environments
                 || self.allowed_environment_uuids.iter().any(|allowed| allowed == id))
+    }
+
+    /// Fork 新增：授权列表是否也限制管理工具（无界面模式、没有放开全部环境时）。
+    pub fn restricts_environment_scope(&self) -> bool {
+        self.scope_manage_tools && !self.allow_all_environments
+    }
+
+    /// Fork 新增：管理工具能否操作这个环境。桌面版管理工具不受授权列表限制。
+    pub fn manages_environment(&self, id: &str) -> bool {
+        !self.restricts_environment_scope() || self.authorizes_environment(id)
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -187,7 +201,7 @@ fn apply_headless_overrides(app: &AppHandle, config: &mut McpConfig) -> Result<(
     }
     apply_overrides(config, &crate::core::headless::McpOverrides::from_env());
     // allow_all_environments 不保存，比较时去掉
-    let comparable = McpConfig { allow_all_environments: false, ..config.clone() };
+    let comparable = McpConfig { allow_all_environments: false, scope_manage_tools: false, ..config.clone() };
     if load_saved_flags(app) != Some(comparable) {
         save_config(app, config)?;
     }
@@ -211,6 +225,8 @@ fn apply_overrides(config: &mut McpConfig, overrides: &crate::core::headless::Mc
     // Fork 修改：保存了授权列表时默认只授权列表里的环境（之前无界面模式一律全部授权，白名单失效）
     config.allow_all_environments =
         overrides.all_environments.unwrap_or(config.allowed_environment_uuids.is_empty());
+    // Fork 修改：没有放开全部环境时，管理工具也只能操作授权列表里的环境（NEW-01）
+    config.scope_manage_tools = true;
     if let Some(token) = &overrides.token {
         config.access_token = token.clone();
     }
@@ -328,10 +344,30 @@ mod tests {
         let mut empty = McpConfig::default();
         apply_overrides(&mut empty, &crate::core::headless::McpOverrides::from_values(None, None, None));
         assert!(empty.authorizes_environment(other));
+        assert!(!empty.restricts_environment_scope());
         // 显式 0：只用列表（空列表就是都不授权）
         let mut none = McpConfig::default();
         apply_overrides(&mut none, &crate::core::headless::McpOverrides::from_values(None, Some("0".into()), None));
         assert!(!none.authorizes_environment(other));
+        assert!(none.restricts_environment_scope());
+    }
+
+    #[test]
+    fn the_whitelist_also_scopes_management_tools_in_headless_mode() {
+        let allowed = "86b388b5-bc92-c28f-020f-883237b32637";
+        let other = "0eb37a2e-0000-4000-8000-000000000000";
+        let mut config = McpConfig::default();
+        config.allowed_environment_uuids = vec![allowed.into()];
+        // 桌面版：管理工具不受授权列表限制
+        assert!(!config.restricts_environment_scope());
+        assert!(config.manages_environment(other));
+        apply_overrides(&mut config, &crate::core::headless::McpOverrides::from_values(None, None, None));
+        assert!(config.restricts_environment_scope());
+        assert!(config.manages_environment(allowed));
+        assert!(!config.manages_environment(other));
+        apply_overrides(&mut config, &crate::core::headless::McpOverrides::from_values(None, Some("1".into()), None));
+        assert!(!config.restricts_environment_scope());
+        assert!(config.manages_environment(other));
     }
 
     #[test]

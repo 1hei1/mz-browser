@@ -157,8 +157,16 @@ impl AsyncTool<McpServer> for ListProxiesTool {
             .list_proxies(LocalApiListProxiesRequest { page, page_size, filters })
             .await?;
 
+        let mut items: Vec<_> = response.items.into_iter().map(map_proxy).collect();
+        // Fork 修改：授权列表生效时环境数只数授权环境（NEW-01）
+        if let Some(authorized) = super::scope::authorized_details(service).await? {
+            for item in &mut items {
+                let count = authorized.iter().filter(|d| d.proxy.as_ref().is_some_and(|p| p.uuid == item.uuid)).count();
+                item.environments_count = Some(count as i64);
+            }
+        }
         Ok(ListProxiesOutput {
-            items: response.items.into_iter().map(map_proxy).collect(),
+            items,
             total: response.total,
             page: response.page,
             page_size: response.page_size,
