@@ -3,6 +3,7 @@ mod bidi_page;
 pub(crate) mod browser;
 pub mod cdp;
 mod cdp_act;
+pub mod dialogs;
 pub mod config;
 pub mod error;
 pub mod manager;

@@ -3,15 +3,22 @@
 //! Every action first re-checks that the page and all of its frames are plain http(s) pages,
 //! only acts on elements that came from the same privacy-reduced accessibility outline the
 //! snapshot tool shows (so password fields and typed values are never reachable), and never
-//! evaluates scripts.
+//! evaluates caller-supplied scripts (only fixed functions such as reading a field's state).
+//!
+//! Fork 修改：导航 / 打开标签页等待加载并返回最终地址；下载、网络错误给出明确错误码，错误页
+//! 仍可读、可继续导航；新增关闭标签页、后退前进刷新、滚动、下拉框选项、窗口大小、上传文件、
+//! 对话框处理；HTML5 原生拖拽；输入框禁用 / 只读 / 长度限制的检查和实际写入字数。
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::browser::WaitUntil;
 use super::cdp::{
-    CdpConnection, PageInfo, assert_frames, child_frames, frame_ax, split_frame_node, authorized_pages, authorized_url, blocked_ids, code, is_secret_node, secret_backend_ids,
-    node_ident, node_is_editable, public_url, truncate,
+    CdpConnection, PageInfo, assert_frames, authorized_url, blocked_ids, child_frames, code, find_page,
+    frame_ax, is_secret_node, main_frame_url, node_ident, node_is_editable, page_targets, page_url_in_scope,
+    public_url, secret_backend_ids, split_frame_node, truncate,
 };
 use super::error::McpToolError;
 
@@ -31,6 +38,10 @@ const ALLOWED_KEYS: [(&str, &str, u32); 13] = [
     ("Home", "Home", 36),
     ("End", "End", 35),
 ];
+/// Page.navigate 要等到服务器返回（慢页面）
+const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(20);
+/// 导航提交后最多再等多久加载完
+const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn upstream(code: &str) -> McpToolError {
     McpToolError::upstream(code)
@@ -46,54 +57,72 @@ async fn attach_authorized(
     origins: &[String],
     page_id: &str,
 ) -> Result<(PageInfo, String), McpToolError> {
-    let pages = authorized_pages(conn, origins).await?;
-    let page = pages
-        .into_iter()
-        .find(|p| p.target_id == page_id)
-        .ok_or_else(|| upstream(code::PAGE_NOT_AUTHORIZED))?;
-    let attached = conn
-        .send("Target.attachToTarget", json!({ "targetId": page.target_id, "flatten": true }), None)
-        .await?;
-    let session = attached
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .ok_or_else(|| upstream(code::COMMAND_FAILED))?
-        .to_string();
+    let page = find_page(conn, origins, page_id).await?;
+    let session = attach(conn, &page.target_id).await?;
     conn.send("Page.enable", json!({}), Some(&session)).await?;
     let tree = conn.send("Page.getFrameTree", json!({}), Some(&session)).await?;
     assert_frames(tree.get("frameTree").unwrap_or(&Value::Null), origins)?;
     Ok((page, session))
 }
 
+async fn attach(conn: &mut CdpConnection, target_id: &str) -> Result<String, McpToolError> {
+    let attached = conn
+        .send("Target.attachToTarget", json!({ "targetId": target_id, "flatten": true }), None)
+        .await?;
+    attached
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| upstream(code::COMMAND_FAILED))
+}
+
 /// Input events are only acknowledged by a visible tab, so make the page the active one first.
 async fn bring_to_front(conn: &mut CdpConnection, session: &str) {
     let _ = conn.send("Page.bringToFront", json!({}), Some(session)).await;
     // let the tab switch settle before the first input event
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
 }
 
-/// Where the page is now, reported only while it is still a plain http(s) page.
+/// Where the page is now. Fork 修改：地址取主框架（含查询串，错误页给出原地址并标记
+/// `errorPage`），不再因为目标信息还没更新就返回 `url: null`。
 async fn current_state(
     conn: &mut CdpConnection,
     origins: &[String],
     target_id: &str,
+    session: Option<&str>,
 ) -> Result<Value, McpToolError> {
-    let info = conn.send("Target.getTargetInfo", json!({ "targetId": target_id }), None).await?;
-    let url = info
+    let info = conn.send("Target.getTargetInfo", json!({ "targetId": target_id }), None).await;
+    let Ok(info) = info else {
+        // 标签页已经关了（例如页面自己 window.close()）
+        return Ok(json!({ "ok": true, "pageId": target_id, "closed": true }));
+    };
+    let target_url = info
         .get("targetInfo")
         .and_then(|t| t.get("url"))
         .and_then(Value::as_str)
-        .unwrap_or("");
-    if authorized_url(url, origins) {
-        Ok(json!({ "ok": true, "pageId": target_id, "url": public_url(url) }))
-    } else {
-        Ok(json!({
-            "ok": true,
-            "pageId": target_id,
-            "url": null,
-            "note": "The page is no longer a plain web page; further tools will refuse it."
-        }))
+        .unwrap_or("")
+        .to_string();
+    let title = info
+        .get("targetInfo")
+        .and_then(|t| t.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut state = json!({ "ok": true, "pageId": target_id, "title": truncate(&title, 256) });
+    let frame = match session {
+        Some(session) => conn.send("Page.getFrameTree", json!({}), Some(session)).await.ok(),
+        None => None,
+    };
+    let (frame_url, error_page) = frame.as_ref().map(main_frame_url).unwrap_or_default();
+    // 目标地址是普通网页时用它（带片段）；还没更新（导航刚提交）或是错误页时用主框架地址
+    let url = if authorized_url(&target_url, &[]) || frame_url.is_empty() { target_url.clone() } else { frame_url };
+    state["url"] = json!(public_url(&url));
+    if error_page {
+        state["errorPage"] = json!(true);
+    } else if !page_url_in_scope(&url, origins) && !url.is_empty() {
+        state["note"] = json!("The page is no longer a plain web page; page tools will refuse it.");
     }
+    Ok(state)
 }
 
 fn require_authorized_url(url: &str, origins: &[String]) -> Result<(), McpToolError> {
@@ -103,34 +132,145 @@ fn require_authorized_url(url: &str, origins: &[String]) -> Result<(), McpToolEr
     Ok(())
 }
 
+/// 导航的结果
+struct Navigation {
+    loaded: bool,
+    http_auth_cancelled: bool,
+}
+
+/// 等页面加载到指定阶段。返回是否等到了（超时不算失败，页面通常已能操作）。
+async fn wait_loaded(
+    conn: &mut CdpConnection,
+    session: &str,
+    wait: WaitUntil,
+    limit: Duration,
+) -> Result<bool, McpToolError> {
+    let method = match wait {
+        WaitUntil::Commit => return Ok(true),
+        WaitUntil::Load => "Page.loadEventFired",
+        WaitUntil::DomContentLoaded => "Page.domContentEventFired",
+    };
+    let found = conn
+        .wait_event(session, limit, |e| {
+            let m = e.get("method").and_then(Value::as_str);
+            // 往返缓存恢复的页面不会再触发 load
+            m == Some(method)
+                || (m == Some("Page.frameNavigated")
+                    && e["params"]["type"].as_str() == Some("BackForwardCacheRestore"))
+        })
+        .await?;
+    Ok(found.is_some())
+}
+
+/// 在已附加的标签页里导航并等待加载。下载 → DOWNLOAD_TRIGGERED；网络错误 → NAVIGATION_FAILED
+/// （页面显示 Chromium 错误页，仍可读、可继续导航）。HTTP 基本认证会被取消，页面显示 401 内容。
+async fn navigate_session(
+    conn: &mut CdpConnection,
+    session: &str,
+    target_id: &str,
+    url: &str,
+    wait: WaitUntil,
+) -> Result<Navigation, McpToolError> {
+    conn.clear_events(session);
+    conn.set_cancel_http_auth(true);
+    let fetch = conn
+        .send(
+            "Fetch.enable",
+            json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }],
+                    "handleAuthRequests": true }),
+            Some(session),
+        )
+        .await
+        .is_ok();
+    let result = async {
+        let reply = conn.send_with_timeout("Page.navigate", json!({ "url": url }), Some(session), NAVIGATE_TIMEOUT).await?;
+        if reply.get("isDownload").and_then(Value::as_bool) == Some(true) {
+            return Err(McpToolError::coded(
+                "DOWNLOAD_TRIGGERED",
+                "The URL started a file download; the page did not change",
+            )
+            .with_details(json!({ "pageId": target_id })));
+        }
+        if let Some(error) = reply.get("errorText").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+            let hint = if error == "net::ERR_ABORTED" {
+                " (the response was probably a download or had no content; the page did not change)"
+            } else {
+                " (the tab shows the browser's error page; it can be read, navigated elsewhere or closed)"
+            };
+            return Err(McpToolError::coded("NAVIGATION_FAILED", format!("{}{hint}", truncate(error, 100)))
+                .with_details(json!({ "pageId": target_id, "errorText": truncate(error, 100) })));
+        }
+        // 同文档导航（只改了 #片段）没有 loaderId，也不会再触发 load
+        let loaded = if reply.get("loaderId").and_then(Value::as_str).is_some_and(|l| !l.is_empty()) {
+            wait_loaded(conn, session, wait, LOAD_TIMEOUT).await?
+        } else {
+            true
+        };
+        Ok(Navigation { loaded, http_auth_cancelled: conn.http_auth_cancelled() })
+    }
+    .await;
+    if fetch {
+        let _ = conn.send("Fetch.disable", json!({}), Some(session)).await;
+    }
+    conn.set_cancel_http_auth(false);
+    result
+}
+
+fn navigation_state(mut state: Value, navigation: &Navigation) -> Value {
+    state["loaded"] = json!(navigation.loaded);
+    if navigation.http_auth_cancelled {
+        state["httpAuthCancelled"] = json!(true);
+    }
+    state
+}
+
 pub async fn navigate(
     conn: &mut CdpConnection,
     origins: &[String],
     page_id: &str,
     url: &str,
+    wait: WaitUntil,
 ) -> Result<Value, McpToolError> {
     require_authorized_url(url, origins)?;
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
-    let result = conn.send("Page.navigate", json!({ "url": url }), Some(&session)).await?;
-    if result.get("errorText").and_then(Value::as_str).is_some() {
-        return Err(upstream("NAVIGATION_FAILED"));
-    }
-    current_state(conn, origins, &page.target_id).await
+    let navigation = navigate_session(conn, &session, &page.target_id, url, wait).await?;
+    let state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    Ok(navigation_state(state, &navigation))
 }
 
+/// Fork 修改：打开空白标签页再导航，和 mz_browser_navigate 一样等加载、报下载 / 网络错误。
 pub async fn open_tab(
     conn: &mut CdpConnection,
     origins: &[String],
     url: &str,
+    wait: WaitUntil,
 ) -> Result<Value, McpToolError> {
     require_authorized_url(url, origins)?;
-    let created = conn.send("Target.createTarget", json!({ "url": url }), None).await?;
+    let created = conn.send("Target.createTarget", json!({ "url": "about:blank" }), None).await?;
     let target_id = created
         .get("targetId")
         .and_then(Value::as_str)
         .ok_or_else(|| upstream(code::COMMAND_FAILED))?
         .to_string();
-    Ok(json!({ "ok": true, "pageId": target_id, "url": public_url(url) }))
+    let session = attach(conn, &target_id).await?;
+    conn.send("Page.enable", json!({}), Some(&session)).await?;
+    match navigate_session(conn, &session, &target_id, url, wait).await {
+        Ok(navigation) => {
+            let state = current_state(conn, origins, &target_id, Some(&session)).await?;
+            Ok(navigation_state(state, &navigation))
+        }
+        Err(error) => {
+            // 下载：新开的空白页没用了，关掉（不是最后一个标签页时）
+            if error.code() == "DOWNLOAD_TRIGGERED" && page_targets(conn).await.map(|p| p.len()).unwrap_or(0) > 1 {
+                let _ = conn.send("Target.closeTarget", json!({ "targetId": target_id }), None).await;
+                return Err(McpToolError::coded(
+                    "DOWNLOAD_TRIGGERED",
+                    "The URL started a file download; the new tab was closed again",
+                ));
+            }
+            Err(error)
+        }
+    }
 }
 
 /// Looks the node up in the same reduced view the snapshot exposes.
@@ -142,11 +282,19 @@ async fn find_node(
 ) -> Result<(Value, u64, bool), McpToolError> {
     // fail closed: without the DOM view the secret fields cannot be recognised
     let secrets = secret_backend_ids(conn, session).await?;
-    let ax = conn
-        .send("Accessibility.getFullAXTree", json!({ "depth": 8 }), Some(session))
-        .await?;
-    let nodes = ax.get("nodes").and_then(Value::as_array).cloned().unwrap_or_default();
-    pick_node(conn, nodes, &secrets, node_id)
+    let mut last = None;
+    // 先按快照的默认深度找，找不到再取更深的树（快照可以用 depth 参数取更深的节点）
+    for depth in [8, 64] {
+        let ax = conn
+            .send("Accessibility.getFullAXTree", json!({ "depth": depth }), Some(session))
+            .await?;
+        let nodes = ax.get("nodes").and_then(Value::as_array).cloned().unwrap_or_default();
+        match pick_node(conn, nodes, &secrets, node_id) {
+            Ok(found) => return Ok(found),
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| upstream(code::COMMAND_FAILED)))
 }
 
 fn pick_node(
@@ -165,11 +313,13 @@ fn pick_node(
         .filter(|n| {
             !blocked.contains(node_id) && n.get("ignored").and_then(Value::as_bool) != Some(true)
         })
-        .ok_or_else(|| invalid("Element not found; take a new snapshot and use a current id"))?;
+        .ok_or_else(|| {
+            McpToolError::coded("ELEMENT_NOT_FOUND", "Element not found; take a new snapshot and use a current id")
+        })?;
     let backend = node
         .get("backendDOMNodeId")
         .and_then(Value::as_u64)
-        .ok_or_else(|| invalid("Element cannot be targeted"))?;
+        .ok_or_else(|| McpToolError::coded("ELEMENT_NOT_TARGETABLE", "Element cannot be targeted"))?;
     let secret = is_secret_node(&node, &secrets);
     Ok((node, backend, secret))
 }
@@ -203,7 +353,7 @@ async fn resolve(
         .await
         .into_iter()
         .find(|f| f.frame_id == frame_id)
-        .ok_or_else(|| invalid("Frame not found; take a new snapshot and use a current id"))?;
+        .ok_or_else(|| McpToolError::coded("FRAME_NOT_FOUND", "Frame not found; take a new snapshot and use a current id"))?;
     let page_secrets = secret_backend_ids(conn, session).await?;
     let owner = if frame.oopif {
         let owner = conn.send("DOM.getFrameOwner", json!({ "frameId": frame.frame_id }), Some(session)).await?;
@@ -228,8 +378,10 @@ async fn target_center(conn: &mut CdpConnection, session: &str, target: &Target)
         .await;
     let model = conn
         .send("DOM.getBoxModel", json!({ "backendNodeId": target.backend }), Some(&target.exec))
-        .await?;
-    let (mut x, mut y) = quad_center(&model).ok_or_else(|| invalid("Element is not visible"))?;
+        .await
+        .map_err(|_| McpToolError::coded("ELEMENT_NOT_VISIBLE", "Element has no visible box (hidden or not rendered)"))?;
+    let (mut x, mut y) = quad_center(&model)
+        .ok_or_else(|| McpToolError::coded("ELEMENT_NOT_VISIBLE", "Element is not visible"))?;
     if let Some(owner) = target.owner {
         let frame_box = conn.send("DOM.getBoxModel", json!({ "backendNodeId": owner }), Some(session)).await?;
         let (ox, oy) = quad_origin(&frame_box).ok_or_else(|| invalid("Frame is not visible"))?;
@@ -254,7 +406,7 @@ async fn mouse_click(conn: &mut CdpConnection, session: &str, x: f64, y: f64) ->
         conn.send("Input.dispatchMouseEvent", params, Some(session)).await?;
         if kind == "mouseMoved" {
             // 和真人一样，移到位置后稍停再按下
-            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            tokio::time::sleep(Duration::from_millis(60)).await;
         }
     }
     Ok(())
@@ -274,7 +426,7 @@ pub async fn click_at(
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
     bring_to_front(conn, &session).await;
     mouse_click(conn, &session, x, y).await?;
-    current_state(conn, origins, &page.target_id).await
+    current_state(conn, origins, &page.target_id, Some(&session)).await
 }
 
 fn valid_point(x: f64, y: f64) -> bool {
@@ -307,7 +459,12 @@ fn drag_path(from: (f64, f64), to: (f64, f64), steps: usize) -> Vec<(f64, f64)> 
         .collect()
 }
 
+pub const MIN_DRAG_MS: u64 = 100;
+pub const MAX_DRAG_MS: u64 = 5000;
+
 /// Fork 新增：按住左键从一点拖到另一点（视口 CSS 像素），用于滑块、拖拽类挑战。
+/// Fork 修改：页面开始 HTML5 原生拖拽（draggable）时，用 Input.setInterceptDrags 拦下拖拽数据，
+/// 在终点依次派发 dragEnter / dragOver / drop，`drop` 事件才会触发。
 pub async fn drag(
     conn: &mut CdpConnection,
     origins: &[String],
@@ -319,26 +476,70 @@ pub async fn drag(
     if !valid_point(from.0, from.1) || !valid_point(to.0, to.1) {
         return Err(invalid("Coordinates must be viewport CSS pixels"));
     }
-    let duration_ms = duration_ms.clamp(100, 5000);
+    if !(MIN_DRAG_MS..=MAX_DRAG_MS).contains(&duration_ms) {
+        return Err(invalid("duration_ms must be between 100 and 5000"));
+    }
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
     bring_to_front(conn, &session).await;
+    conn.clear_events(&session);
+    let intercept = conn.send("Input.setInterceptDrags", json!({ "enabled": true }), Some(&session)).await.is_ok();
     let mouse = |kind: &str, (x, y): (f64, f64), button: &str, buttons: u32| {
         let clicks = u32::from(kind != "mouseMoved");
         json!({ "type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": clicks })
     };
-    conn.send("Input.dispatchMouseEvent", mouse("mouseMoved", from, "none", 0), Some(&session)).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-    conn.send("Input.dispatchMouseEvent", mouse("mousePressed", from, "left", 1), Some(&session)).await?;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let steps = ((duration_ms / 16) as usize).clamp(8, 120);
-    let pause = std::time::Duration::from_millis(duration_ms / steps as u64);
-    for point in drag_path(from, to, steps) {
-        conn.send("Input.dispatchMouseEvent", mouse("mouseMoved", point, "left", 1), Some(&session)).await?;
-        tokio::time::sleep(pause).await;
+    let result = async {
+        conn.send("Input.dispatchMouseEvent", mouse("mouseMoved", from, "none", 0), Some(&session)).await?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        conn.send("Input.dispatchMouseEvent", mouse("mousePressed", from, "left", 1), Some(&session)).await?;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let steps = ((duration_ms / 16) as usize).clamp(8, 120);
+        let pause = Duration::from_millis(duration_ms / steps as u64);
+        let mut drag_data: Option<Value> = None;
+        for point in drag_path(from, to, steps) {
+            if let Some(data) = &drag_data {
+                // 原生拖拽开始后，后续移动用拖拽事件
+                let _ = conn
+                    .send("Input.dispatchDragEvent", json!({ "type": "dragOver", "x": point.0, "y": point.1, "data": data }), Some(&session))
+                    .await;
+            } else {
+                conn.send("Input.dispatchMouseEvent", mouse("mouseMoved", point, "left", 1), Some(&session)).await?;
+                if let Some(event) = conn.find_event(&session, "Input.dragIntercepted") {
+                    let data = event["params"]["data"].clone();
+                    conn.send("Input.dispatchDragEvent", json!({ "type": "dragEnter", "x": point.0, "y": point.1, "data": data }), Some(&session))
+                        .await?;
+                    drag_data = Some(data);
+                }
+            }
+            tokio::time::sleep(pause).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if drag_data.is_none() {
+            // 最后一次移动后才开始的拖拽
+            if let Some(event) = conn.find_event(&session, "Input.dragIntercepted") {
+                let data = event["params"]["data"].clone();
+                conn.send("Input.dispatchDragEvent", json!({ "type": "dragEnter", "x": to.0, "y": to.1, "data": data }), Some(&session))
+                    .await?;
+                drag_data = Some(data);
+            }
+        }
+        let html5 = drag_data.is_some();
+        if let Some(data) = drag_data {
+            conn.send("Input.dispatchDragEvent", json!({ "type": "dragOver", "x": to.0, "y": to.1, "data": data }), Some(&session))
+                .await?;
+            conn.send("Input.dispatchDragEvent", json!({ "type": "drop", "x": to.0, "y": to.1, "data": data }), Some(&session))
+                .await?;
+        }
+        conn.send("Input.dispatchMouseEvent", mouse("mouseReleased", to, "left", 0), Some(&session)).await?;
+        Ok::<bool, McpToolError>(html5)
     }
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-    conn.send("Input.dispatchMouseEvent", mouse("mouseReleased", to, "left", 0), Some(&session)).await?;
-    current_state(conn, origins, &page.target_id).await
+    .await;
+    if intercept {
+        let _ = conn.send("Input.setInterceptDrags", json!({ "enabled": false }), Some(&session)).await;
+    }
+    let html5 = result?;
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    state["html5Drag"] = json!(html5);
+    Ok(state)
 }
 
 /// Fork 新增：当前可见区域截图（PNG，base64），附带视口尺寸，用于按坐标点击。
@@ -354,12 +555,12 @@ pub async fn screenshot(
     let width = viewport.get("clientWidth").and_then(Value::as_f64).unwrap_or(0.0);
     let height = viewport.get("clientHeight").and_then(Value::as_f64).unwrap_or(0.0);
     let shot = conn
-        .send("Page.captureScreenshot", json!({ "format": "png", "fromSurface": true }), Some(&session))
+        .send_with_timeout("Page.captureScreenshot", json!({ "format": "png", "fromSurface": true }), Some(&session), Duration::from_secs(10))
         .await?;
     let data = shot.get("data").and_then(Value::as_str).ok_or_else(|| upstream(code::COMMAND_FAILED))?.to_string();
     let (image_width, image_height) = png_size(&data).unwrap_or((0, 0));
     let scale = if image_width > 0 && width > 0.0 { width / f64::from(image_width) } else { 1.0 };
-    let mut state = current_state(conn, origins, &page.target_id).await?;
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
     state["image"] = json!(data);
     state["imageWidth"] = json!(image_width);
     state["imageHeight"] = json!(image_height);
@@ -368,16 +569,6 @@ pub async fn screenshot(
     // 图片像素坐标乘以 scale 就是 mz_browser_click_at 的坐标
     state["scale"] = json!(scale);
     Ok(state)
-}
-
-#[cfg(test)]
-mod drag_tests {
-    #[test]
-    fn drag_path_ends_exactly_on_target() {
-        let path = super::drag_path((10.0, 10.0), (300.0, 40.0), 30);
-        assert_eq!(path.len(), 30);
-        assert_eq!(*path.last().unwrap(), (300.0, 40.0));
-    }
 }
 
 fn png_size(data: &str) -> Option<(u32, u32)> {
@@ -404,6 +595,132 @@ fn quad_center(model: &Value) -> Option<(f64, f64)> {
     Some(((n[0] + n[2] + n[4] + n[6]) / 4.0, (n[1] + n[3] + n[5] + n[7]) / 4.0))
 }
 
+/// 在元素上调用一段固定的函数（不是调用方给的脚本），返回它的返回值。
+async fn call_on(
+    conn: &mut CdpConnection,
+    session: &str,
+    backend: u64,
+    function: &str,
+    args: Vec<Value>,
+) -> Result<Option<Value>, McpToolError> {
+    let object = conn.send("DOM.resolveNode", json!({ "backendNodeId": backend }), Some(session)).await?;
+    let Some(object_id) = object.get("object").and_then(|o| o.get("objectId")).and_then(Value::as_str).map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    let arguments: Vec<Value> = args.into_iter().map(|value| json!({ "value": value })).collect();
+    let result = conn
+        .send(
+            "Runtime.callFunctionOn",
+            json!({ "objectId": object_id, "functionDeclaration": function, "arguments": arguments, "returnByValue": true }),
+            Some(session),
+        )
+        .await;
+    let _ = conn.send("Runtime.releaseObject", json!({ "objectId": object_id }), Some(session)).await;
+    Ok(result?.get("result").and_then(|r| r.get("value")).cloned())
+}
+
+/// 原生 <select> 选项：在下拉框上按序号 / 值 / 文字选中，触发 input 和 change。
+const SELECT_FUNCTION: &str = r#"function (by, wanted) {
+  const select = this.tagName === 'SELECT' ? this : (this.closest ? this.closest('select') : null);
+  if (!select) return { error: 'NOT_A_SELECT' };
+  if (select.disabled) return { error: 'FIELD_DISABLED' };
+  const options = Array.from(select.options);
+  const label = (o) => (o.label || o.text || '').trim();
+  let index = -1;
+  if (by === 'self') index = options.indexOf(this);
+  else if (by === 'index') index = Number(wanted);
+  else if (by === 'value') index = options.findIndex((o) => o.value === wanted);
+  else index = options.findIndex((o) => label(o) === String(wanted).trim());
+  if (by === 'label' && index < 0) {
+    const w = String(wanted).trim().toLowerCase();
+    index = options.findIndex((o) => label(o).toLowerCase() === w);
+  }
+  if (!Number.isInteger(index) || index < 0 || index >= options.length) {
+    return { error: 'OPTION_NOT_FOUND', options: options.slice(0, 50).map((o) => ({ value: o.value, label: label(o) })) };
+  }
+  if (options[index].disabled) return { error: 'OPTION_DISABLED' };
+  if (document.activeElement === select) select.blur();
+  select.selectedIndex = index;
+  select.dispatchEvent(new Event('input', { bubbles: true }));
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+  return { value: select.value, label: label(options[index]), index: index };
+}"#;
+
+/// 选项选中方式
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OptionBy {
+    Value,
+    Label,
+    Index,
+}
+
+impl OptionBy {
+    pub fn parse(value: Option<&str>) -> Result<Self, McpToolError> {
+        match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            None | Some("") | Some("label") | Some("text") => Ok(Self::Label),
+            Some("value") => Ok(Self::Value),
+            Some("index") => Ok(Self::Index),
+            _ => Err(invalid("by must be label, value or index")),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Value => "value",
+            Self::Label => "label",
+            Self::Index => "index",
+        }
+    }
+}
+
+fn select_outcome(result: Option<Value>) -> Result<Value, McpToolError> {
+    let result = result.ok_or_else(|| upstream(code::COMMAND_FAILED))?;
+    if let Some(error) = result.get("error").and_then(Value::as_str) {
+        let message = match error {
+            "NOT_A_SELECT" => "Element is not a native <select> or one of its options",
+            "FIELD_DISABLED" => "The select box is disabled",
+            "OPTION_DISABLED" => "The option is disabled",
+            _ => "No such option",
+        };
+        let mut failure = McpToolError::coded(error, message);
+        if let Some(options) = result.get("options") {
+            failure = failure.with_details(json!({ "options": options }));
+        }
+        return Err(failure);
+    }
+    Ok(result)
+}
+
+/// Fork 新增：选中原生 <select> 的选项（mz_browser_select_option）。
+pub async fn select_option(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    node_id: &str,
+    by: OptionBy,
+    value: &str,
+) -> Result<Value, McpToolError> {
+    if value.chars().count() > 500 {
+        return Err(invalid("value is too long"));
+    }
+    let wanted = match by {
+        OptionBy::Index => json!(value.trim().parse::<i64>().map_err(|_| invalid("index must be a number"))?),
+        _ => json!(value),
+    };
+    let (page, session) = attach_authorized(conn, origins, page_id).await?;
+    let target = resolve(conn, origins, &session, node_id).await?;
+    let result = call_on(conn, &target.exec, target.backend, SELECT_FUNCTION, vec![json!(by.as_str()), wanted]).await?;
+    let selected = select_outcome(result)?;
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    state["selected"] = selected;
+    Ok(state)
+}
+
+fn node_role(node: &Value) -> &str {
+    node.get("role").and_then(|r| r.get("value")).and_then(Value::as_str).unwrap_or("")
+}
+
 pub async fn click(
     conn: &mut CdpConnection,
     origins: &[String],
@@ -412,10 +729,25 @@ pub async fn click(
 ) -> Result<Value, McpToolError> {
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
     let target = resolve(conn, origins, &session, node_id).await?;
+    // Fork 修改：原生下拉框的选项画在单独的弹出层里，没有可点的位置，改成直接选中
+    if matches!(node_role(&target.node), "option" | "MenuListOption") {
+        let result = call_on(conn, &target.exec, target.backend, SELECT_FUNCTION, vec![json!("self"), json!("")]).await?;
+        let not_native = result
+            .as_ref()
+            .and_then(|r| r.get("error"))
+            .and_then(Value::as_str)
+            == Some("NOT_A_SELECT");
+        if !not_native {
+            let selected = select_outcome(result)?;
+            let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+            state["selected"] = selected;
+            return Ok(state);
+        }
+    }
     bring_to_front(conn, &session).await;
     let (x, y) = target_center(conn, &session, &target).await?;
     mouse_click(conn, &session, x, y).await?;
-    current_state(conn, origins, &page.target_id).await
+    current_state(conn, origins, &page.target_id, Some(&session)).await
 }
 
 async fn key_press(
@@ -452,7 +784,61 @@ pub async fn press_key(
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
     bring_to_front(conn, &session).await;
     key_press(conn, &session, key, code, vk).await?;
-    current_state(conn, origins, &page.target_id).await
+    current_state(conn, origins, &page.target_id, Some(&session)).await
+}
+
+/// 输入框的状态：是否禁用 / 只读、是否 contenteditable、长度限制和当前字数（不含内容本身）。
+const FIELD_STATE_FUNCTION: &str = r#"function () {
+  const ce = !!this.isContentEditable;
+  const text = ce ? (this.innerText || '') : (typeof this.value === 'string' ? this.value : '');
+  return {
+    disabled: !!this.disabled || this.getAttribute('aria-disabled') === 'true' || (this.closest && !!this.closest('fieldset[disabled]')),
+    readOnly: !ce && (!!this.readOnly || this.getAttribute('aria-readonly') === 'true'),
+    contentEditable: ce,
+    maxLength: typeof this.maxLength === 'number' && this.maxLength >= 0 ? this.maxLength : -1,
+    length: Array.from(text).length
+  };
+}"#;
+
+/// 光标移到内容末尾（不清空时追加输入）。
+const CARET_END_FUNCTION: &str = r#"function () {
+  try {
+    if (this.isContentEditable) {
+      const range = document.createRange();
+      range.selectNodeContents(this);
+      range.collapse(false);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+    } else if (typeof this.setSelectionRange === 'function' && typeof this.value === 'string') {
+      this.setSelectionRange(this.value.length, this.value.length);
+    }
+  } catch (e) {}
+  return true;
+}"#;
+
+#[derive(Debug, Clone, Default)]
+struct FieldState {
+    disabled: bool,
+    read_only: bool,
+    content_editable: bool,
+    max_length: i64,
+    length: i64,
+}
+
+fn parse_field_state(value: Option<Value>) -> Option<FieldState> {
+    let value = value?;
+    Some(FieldState {
+        disabled: value.get("disabled")?.as_bool().unwrap_or(false),
+        read_only: value.get("readOnly").and_then(Value::as_bool).unwrap_or(false),
+        content_editable: value.get("contentEditable").and_then(Value::as_bool).unwrap_or(false),
+        max_length: value.get("maxLength").and_then(Value::as_i64).unwrap_or(-1),
+        length: value.get("length").and_then(Value::as_i64).unwrap_or(0),
+    })
+}
+
+async fn field_state(conn: &mut CdpConnection, session: &str, backend: u64) -> Option<FieldState> {
+    parse_field_state(call_on(conn, session, backend, FIELD_STATE_FUNCTION, vec![]).await.ok().flatten())
 }
 
 pub async fn type_text(
@@ -468,13 +854,24 @@ pub async fn type_text(
         return Err(invalid("Text must be 1 to 2000 characters"));
     }
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
-    let Target { exec, node, backend, secret, .. } = resolve(conn, origins, &session, node_id).await?;
+    let Target { exec, node, backend, .. } = resolve(conn, origins, &session, node_id).await?;
     if !node_is_editable(&node) {
-        return Err(invalid("Element is not an editable field"));
+        return Err(McpToolError::coded("NOT_EDITABLE", "Element is not an editable field"));
+    }
+    conn.send("DOM.enable", json!({}), Some(&exec)).await?;
+    let before = field_state(conn, &exec, backend).await;
+    if let Some(state) = &before {
+        if state.disabled {
+            return Err(McpToolError::coded("FIELD_DISABLED", "The field is disabled"));
+        }
+        if state.read_only {
+            return Err(McpToolError::coded("FIELD_READONLY", "The field is read-only"));
+        }
     }
     bring_to_front(conn, &session).await;
-    conn.send("DOM.enable", json!({}), Some(&exec)).await?;
-    conn.send("DOM.focus", json!({ "backendNodeId": backend }), Some(&exec)).await?;
+    conn.send("DOM.focus", json!({ "backendNodeId": backend }), Some(&exec))
+        .await
+        .map_err(|_| McpToolError::coded("FIELD_NOT_FOCUSABLE", "The field cannot be focused"))?;
     if clear {
         conn.send(
             "Input.dispatchKeyEvent",
@@ -485,17 +882,38 @@ pub async fn type_text(
             Some(&session),
         )
         .await?;
+    } else {
+        // Fork 修改：不清空时接着已有内容往后写（之前 contenteditable 会插到开头）
+        let _ = call_on(conn, &exec, backend, CARET_END_FUNCTION, vec![]).await;
     }
     conn.send("Input.insertText", json!({ "text": text }), Some(&session)).await?;
+    let requested = text.chars().count() as i64;
+    let after = field_state(conn, &exec, backend).await;
     if submit {
         key_press(conn, &session, "Enter", "Enter", 13).await?;
     }
-    let mut state = current_state(conn, origins, &page.target_id).await?;
-    state["typedChars"] = json!(text.chars().count());
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    // 实际写进去的字数（长度限制会截断）；读不到字段状态时按请求的字数算
+    let inserted = match (&before, &after) {
+        (Some(b), Some(a)) => (a.length - if clear { 0 } else { b.length }).clamp(0, requested),
+        _ => requested,
+    };
+    state["typedChars"] = json!(inserted);
+    state["requestedChars"] = json!(requested);
+    if inserted < requested {
+        state["truncated"] = json!(true);
+        if let Some(max) = after.as_ref().map(|a| a.max_length).filter(|m| *m >= 0) {
+            state["maxLength"] = json!(max);
+        }
+    }
+    if after.as_ref().is_some_and(|a| a.content_editable) {
+        state["contentEditable"] = json!(true);
+    }
     Ok(state)
 }
 
 /// Reads the real current value of an input or password field. Only for the highest tier.
+/// Fork 修改：contenteditable 元素读它的文字。
 pub async fn read_field(
     conn: &mut CdpConnection,
     origins: &[String],
@@ -507,47 +925,346 @@ pub async fn read_field(
     }
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
     let Target { exec, node, backend, secret, .. } = resolve(conn, origins, &session, node_id).await?;
-    let session = exec;
     if !node_is_editable(&node) {
-        return Err(invalid("Element is not an editable field"));
+        return Err(McpToolError::coded("NOT_EDITABLE", "Element is not an editable field"));
     }
-    let object = conn
-        .send("DOM.resolveNode", json!({ "backendNodeId": backend }), Some(&session))
-        .await?;
-    let object_id = object
-        .get("object")
-        .and_then(|o| o.get("objectId"))
-        .and_then(Value::as_str)
-        .ok_or_else(|| upstream(code::COMMAND_FAILED))?
-        .to_string();
     // a fixed property read, never caller-supplied script
-    let result = conn
-        .send(
-            "Runtime.callFunctionOn",
-            json!({
-                "objectId": object_id,
-                "functionDeclaration": "function() { return typeof this.value === 'string' ? this.value : ''; }",
-                "returnByValue": true
-            }),
-            Some(&session),
-        )
-        .await;
-    let _ = conn.send("Runtime.releaseObject", json!({ "objectId": object_id }), Some(&session)).await;
-    let value = result?
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let mut state = current_state(conn, origins, &page.target_id).await?;
+    let value = call_on(
+        conn,
+        &exec,
+        backend,
+        "function() { if (this.isContentEditable) return this.innerText || ''; return typeof this.value === 'string' ? this.value : ''; }",
+        vec![],
+    )
+    .await?
+    .ok_or_else(|| upstream(code::COMMAND_FAILED))?;
+    let value = value.as_str().unwrap_or("").to_string();
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
     state["value"] = json!(truncate(&value, 4000));
     state["isPassword"] = json!(secret);
     Ok(state)
 }
 
+/// Fork 新增：关闭标签页。只剩这一个标签页时先开一个空白页，免得窗口关掉、内核退出。
+pub async fn close_tab(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+) -> Result<Value, McpToolError> {
+    let pages = page_targets(conn).await?;
+    let page = pages
+        .iter()
+        .find(|p| p.target_id == page_id)
+        .ok_or_else(|| upstream(code::PAGE_NOT_FOUND))?;
+    // 错误页的目标地址是原来的 http(s) 地址；chrome:// 之类的内部页面不碰
+    if !page_url_in_scope(&page.url, origins) {
+        return Err(upstream(code::PAGE_NOT_PLAIN));
+    }
+    let mut opened = None;
+    if pages.len() <= 1 {
+        let created = conn.send("Target.createTarget", json!({ "url": "about:blank" }), None).await?;
+        opened = created.get("targetId").and_then(Value::as_str).map(str::to_string);
+    }
+    let closed = conn.send("Target.closeTarget", json!({ "targetId": page_id }), None).await?;
+    if closed.get("success").and_then(Value::as_bool) == Some(false) {
+        return Err(McpToolError::coded("CLOSE_FAILED", "The browser refused to close the tab"));
+    }
+    let mut out = json!({ "ok": true, "pageId": page_id, "closed": true });
+    if let Some(blank) = opened {
+        out["openedBlankPageId"] = json!(blank);
+    }
+    Ok(out)
+}
+
+/// 后退 / 前进 / 刷新
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAction {
+    Back,
+    Forward,
+    Reload,
+}
+
+impl HistoryAction {
+    pub fn parse(value: &str) -> Result<Self, McpToolError> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "back" => Ok(Self::Back),
+            "forward" => Ok(Self::Forward),
+            "reload" | "refresh" => Ok(Self::Reload),
+            _ => Err(invalid("action must be back, forward or reload")),
+        }
+    }
+}
+
+/// Fork 新增：后退、前进、刷新，并等加载。
+pub async fn history(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    action: HistoryAction,
+    wait: WaitUntil,
+) -> Result<Value, McpToolError> {
+    let (page, session) = attach_authorized(conn, origins, page_id).await?;
+    conn.clear_events(&session);
+    match action {
+        HistoryAction::Reload => {
+            conn.send_with_timeout("Page.reload", json!({}), Some(&session), NAVIGATE_TIMEOUT).await?;
+        }
+        HistoryAction::Back | HistoryAction::Forward => {
+            let entries = conn.send("Page.getNavigationHistory", json!({}), Some(&session)).await?;
+            let current = entries.get("currentIndex").and_then(Value::as_i64).unwrap_or(0);
+            let list = entries.get("entries").and_then(Value::as_array).cloned().unwrap_or_default();
+            let index = if action == HistoryAction::Back { current - 1 } else { current + 1 };
+            let entry = usize::try_from(index)
+                .ok()
+                .and_then(|i| list.get(i))
+                .ok_or_else(|| McpToolError::coded("NO_HISTORY_ENTRY", "There is no page to go to in that direction"))?;
+            let url = entry.get("url").and_then(Value::as_str).unwrap_or("");
+            if !page_url_in_scope(url, origins) {
+                return Err(McpToolError::coded("PAGE_NOT_PLAIN", "That history entry is not a plain web page"));
+            }
+            let entry_id = entry.get("id").cloned().unwrap_or(Value::Null);
+            conn.send("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }), Some(&session)).await?;
+        }
+    }
+    let loaded = wait_loaded(conn, &session, wait, LOAD_TIMEOUT).await?;
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    state["loaded"] = json!(loaded);
+    Ok(state)
+}
+
+/// 滚动请求：滚到元素、滚到顶 / 底，或按像素滚动（鼠标滚轮，和真人一样）
+#[derive(Debug, Clone, Default)]
+pub struct ScrollRequest {
+    pub node_id: Option<String>,
+    pub to: Option<String>,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    /// 滚轮所在的点（视口 CSS 像素）；默认视口中心
+    pub at: Option<(f64, f64)>,
+}
+
+async fn scroll_position(conn: &mut CdpConnection, session: &str) -> Result<Value, McpToolError> {
+    let metrics = conn.send("Page.getLayoutMetrics", json!({}), Some(session)).await?;
+    let viewport = &metrics["cssVisualViewport"];
+    let content = &metrics["cssContentSize"];
+    Ok(json!({
+        "scrollX": viewport["pageX"].as_f64().unwrap_or(0.0).round(),
+        "scrollY": viewport["pageY"].as_f64().unwrap_or(0.0).round(),
+        "viewportWidth": viewport["clientWidth"].as_f64().unwrap_or(0.0),
+        "viewportHeight": viewport["clientHeight"].as_f64().unwrap_or(0.0),
+        "contentWidth": content["width"].as_f64().unwrap_or(0.0),
+        "contentHeight": content["height"].as_f64().unwrap_or(0.0),
+    }))
+}
+
+/// 一段距离拆成几次滚轮
+fn wheel_steps(delta: f64) -> Vec<f64> {
+    if delta.abs() < 0.5 {
+        return vec![];
+    }
+    let count = (delta.abs() / 600.0).ceil().clamp(1.0, 60.0) as usize;
+    vec![delta / count as f64; count]
+}
+
+/// Fork 新增：滚动页面（mz_browser_scroll）。
+pub async fn scroll(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    request: &ScrollRequest,
+) -> Result<Value, McpToolError> {
+    for value in [request.delta_x, request.delta_y] {
+        if !value.is_finite() || value.abs() > 100_000.0 {
+            return Err(invalid("delta_x and delta_y must be between -100000 and 100000"));
+        }
+    }
+    let (page, session) = attach_authorized(conn, origins, page_id).await?;
+    if let Some(node_id) = &request.node_id {
+        let target = resolve(conn, origins, &session, node_id).await?;
+        conn.send("DOM.enable", json!({}), Some(&session)).await?;
+        if let Some(owner) = target.owner {
+            let _ = conn.send("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": owner }), Some(&session)).await;
+            conn.send("DOM.enable", json!({}), Some(&target.exec)).await?;
+        }
+        conn.send("DOM.scrollIntoViewIfNeeded", json!({ "backendNodeId": target.backend }), Some(&target.exec))
+            .await
+            .map_err(|_| McpToolError::coded("ELEMENT_NOT_VISIBLE", "Element cannot be scrolled into view"))?;
+    } else {
+        bring_to_front(conn, &session).await;
+        let position = scroll_position(conn, &session).await?;
+        let (mut dx, mut dy) = (request.delta_x, request.delta_y);
+        match request.to.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            None | Some("") => {}
+            Some("top") => {
+                dx = 0.0;
+                dy = -position["scrollY"].as_f64().unwrap_or(0.0);
+            }
+            Some("bottom") => {
+                dx = 0.0;
+                dy = position["contentHeight"].as_f64().unwrap_or(0.0)
+                    - position["scrollY"].as_f64().unwrap_or(0.0)
+                    - position["viewportHeight"].as_f64().unwrap_or(0.0);
+            }
+            Some(_) => return Err(invalid("to must be top or bottom")),
+        }
+        if dx == 0.0 && dy == 0.0 && request.to.is_none() {
+            return Err(invalid("Give node_id, to (top|bottom) or a non-zero delta_x / delta_y"));
+        }
+        let (x, y) = request.at.unwrap_or((
+            position["viewportWidth"].as_f64().unwrap_or(800.0) / 2.0,
+            position["viewportHeight"].as_f64().unwrap_or(600.0) / 2.0,
+        ));
+        if !valid_point(x, y) {
+            return Err(invalid("x and y must be viewport coordinates in CSS pixels"));
+        }
+        let steps_y = wheel_steps(dy);
+        let steps_x = wheel_steps(dx);
+        let count = steps_y.len().max(steps_x.len());
+        for i in 0..count {
+            let params = json!({
+                "type": "mouseWheel", "x": x, "y": y,
+                "deltaX": steps_x.get(i).copied().unwrap_or(0.0),
+                "deltaY": steps_y.get(i).copied().unwrap_or(0.0),
+            });
+            conn.send("Input.dispatchMouseEvent", params, Some(&session)).await?;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        // 平滑滚动要一点时间才到位
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    state["scroll"] = scroll_position(conn, &session).await?;
+    Ok(state)
+}
+
+/// Fork 新增：调整浏览器窗口大小（真实窗口，不是模拟视口，关掉连接后仍然有效）。
+pub async fn set_window_size(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    width: u32,
+    height: u32,
+) -> Result<Value, McpToolError> {
+    if !(300..=8000).contains(&width) || !(200..=8000).contains(&height) {
+        return Err(invalid("width must be 300-8000 and height 200-8000 pixels"));
+    }
+    let (page, session) = attach_authorized(conn, origins, page_id).await?;
+    let window = conn.send("Browser.getWindowForTarget", json!({ "targetId": page.target_id }), None).await?;
+    let window_id = window.get("windowId").cloned().ok_or_else(|| upstream(code::COMMAND_FAILED))?;
+    let state = window["bounds"]["windowState"].as_str().unwrap_or("normal");
+    if state != "normal" {
+        conn.send("Browser.setWindowBounds", json!({ "windowId": window_id, "bounds": { "windowState": "normal" } }), None)
+            .await?;
+    }
+    conn.send("Browser.setWindowBounds", json!({ "windowId": window_id, "bounds": { "width": width, "height": height } }), None)
+        .await?;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut out = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    let position = scroll_position(conn, &session).await?;
+    out["viewportWidth"] = position["viewportWidth"].clone();
+    out["viewportHeight"] = position["viewportHeight"].clone();
+    // 指纹设置会把窗口限制在伪装的屏幕尺寸内，实际大小可能比请求的小
+    let bounds = conn.send("Browser.getWindowForTarget", json!({ "targetId": page.target_id }), None).await?;
+    out["windowWidth"] = bounds["bounds"]["width"].clone();
+    out["windowHeight"] = bounds["bounds"]["height"].clone();
+    Ok(out)
+}
+
+pub const MAX_UPLOAD_FILES: usize = 10;
+
+/// Fork 新增：给 <input type=file> 设置要上传的本机文件（只在完全页面访问时可用）。
+pub async fn upload_file(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    node_id: &str,
+    files: &[String],
+) -> Result<Value, McpToolError> {
+    if !conn.full_access() {
+        return Err(invalid("Full page access is disabled"));
+    }
+    if files.is_empty() || files.len() > MAX_UPLOAD_FILES {
+        return Err(invalid("files must contain 1 to 10 absolute file paths"));
+    }
+    for file in files {
+        let path = std::path::Path::new(file);
+        if !path.is_absolute() || !path.is_file() {
+            return Err(McpToolError::coded("FILE_NOT_FOUND", format!("Not an existing file: {}", truncate(file, 300))));
+        }
+    }
+    let (page, session) = attach_authorized(conn, origins, page_id).await?;
+    let target = resolve(conn, origins, &session, node_id).await?;
+    let described = conn.send("DOM.describeNode", json!({ "backendNodeId": target.backend }), Some(&target.exec)).await?;
+    let node = &described["node"];
+    let is_file_input = node["nodeName"].as_str().is_some_and(|n| n.eq_ignore_ascii_case("input"))
+        && node["attributes"]
+            .as_array()
+            .map(|attrs| {
+                attrs.chunks(2).any(|pair| {
+                    pair.first().and_then(Value::as_str).is_some_and(|n| n.eq_ignore_ascii_case("type"))
+                        && pair.get(1).and_then(Value::as_str).is_some_and(|v| v.trim().eq_ignore_ascii_case("file"))
+                })
+            })
+            .unwrap_or(false);
+    if !is_file_input {
+        return Err(McpToolError::coded("NOT_FILE_INPUT", "Element is not an <input type=file>"));
+    }
+    conn.send("DOM.setFileInputFiles", json!({ "files": files, "backendNodeId": target.backend }), Some(&target.exec))
+        .await?;
+    let mut state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
+    state["files"] = json!(files.len());
+    Ok(state)
+}
+
+/// Fork 新增：没有守护连接时，自己附加到页面去接受 / 拒绝对话框。
+pub async fn answer_dialog(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    page_id: &str,
+    accept: bool,
+    prompt_text: Option<String>,
+) -> Result<Value, McpToolError> {
+    let page = find_page(conn, origins, page_id).await?;
+    let session = attach(conn, &page.target_id).await?;
+    let mut params = json!({ "accept": accept });
+    if let Some(text) = &prompt_text {
+        params["promptText"] = json!(text);
+    }
+    let mut handled = conn.send("Page.handleJavaScriptDialog", params.clone(), Some(&session)).await.is_ok();
+    if !handled {
+        // 打开 Page 域后浏览器会把开着的对话框告诉这个会话，连接的策略按这次的回答处理
+        let _ = conn.send_with_timeout("Page.enable", json!({}), Some(&session), Duration::from_secs(3)).await;
+        handled = conn.dialogs().iter().any(|d| d["handled"] != "pending")
+            || conn.send("Page.handleJavaScriptDialog", params, Some(&session)).await.is_ok();
+    }
+    if !handled {
+        return Err(McpToolError::coded("NO_DIALOG", "No JavaScript dialog is open on this page"));
+    }
+    Ok(json!({ "ok": true, "pageId": page_id, "accepted": accept }))
+}
+
 /// Short, log-safe description (never includes typed text).
 pub fn describe(action: &str, page_id: &str) -> String {
     format!("{action} page={}", truncate(page_id, 64))
+}
+
+#[cfg(test)]
+mod drag_tests {
+    #[test]
+    fn drag_path_ends_exactly_on_target() {
+        let path = super::drag_path((10.0, 10.0), (300.0, 40.0), 30);
+        assert_eq!(path.len(), 30);
+        assert_eq!(*path.last().unwrap(), (300.0, 40.0));
+    }
+
+    #[test]
+    fn wheel_steps_split_long_distances() {
+        assert!(super::wheel_steps(0.0).is_empty());
+        assert_eq!(super::wheel_steps(300.0), vec![300.0]);
+        let steps = super::wheel_steps(-1500.0);
+        assert_eq!(steps.len(), 3);
+        assert!((steps.iter().sum::<f64>() + 1500.0).abs() < 1e-6);
+    }
 }
 
 #[cfg(test)]
@@ -640,7 +1357,7 @@ mod tests {
         let (url, log) = fake_kernel(page_replies()).await;
         let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
         let out = click(&mut conn, &origins(), "A", "1").await.unwrap();
-        assert_eq!(out["url"], "https://example.com/next");
+        assert_eq!(out["url"], "https://example.com/next?q=1");
         let sent = log.lock().unwrap().clone();
         let press = sent.iter().find(|r| r["params"]["type"] == "mousePressed").unwrap();
         assert_eq!(press["params"]["x"], 20.0);
@@ -663,7 +1380,8 @@ mod tests {
         let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
         for node in ["3", "1", "4", "99"] {
             let result = type_text(&mut conn, &origins(), "A", node, "hello", false, false).await;
-            assert!(matches!(result, Err(McpToolError::InvalidParams(_))), "node {node}");
+            let code = result.expect_err(node).code();
+            assert!(["ELEMENT_NOT_FOUND", "NOT_EDITABLE"].contains(&code.as_str()), "node {node}: {code}");
         }
         assert!(!methods(&log).contains(&"Input.insertText".to_string()));
     }
@@ -716,11 +1434,13 @@ mod tests {
         let (url, _log) = fake_kernel(page_replies()).await;
         let mut conn = CdpConnection::connect_validated(&url).await.unwrap();
         for bad in ["https://evil.example/", "javascript:alert(1)", "file:///c:/x", "http://example.com/"] {
-            let result = navigate(&mut conn, &origins(), "A", bad).await;
+            let result = navigate(&mut conn, &origins(), "A", bad, WaitUntil::Load).await;
             assert!(matches!(result, Err(McpToolError::InvalidParams(_))), "{bad}");
         }
-        assert!(navigate(&mut conn, &origins(), "A", "https://example.com/next").await.is_ok());
-        assert!(open_tab(&mut conn, &origins(), "https://evil.example/").await.is_err());
+        let moved = navigate(&mut conn, &origins(), "A", "https://example.com/next", WaitUntil::Load).await.unwrap();
+        assert_eq!(moved["url"], "https://example.com/next?q=1");
+        assert!(moved.get("note").is_none());
+        assert!(open_tab(&mut conn, &origins(), "https://evil.example/", WaitUntil::Load).await.is_err());
     }
 
     /// Needs a running kernel: `MZ_LIVE_CDP_WS=ws://127.0.0.1:<port>/devtools/browser/<id>
@@ -758,7 +1478,7 @@ Connection: close
         let origins = vec![origin.clone()];
 
         let mut conn = CdpConnection::connect(&ws).await.unwrap();
-        let tab = open_tab(&mut conn, &origins, &format!("{origin}/")).await.unwrap();
+        let tab = open_tab(&mut conn, &origins, &format!("{origin}/"), WaitUntil::Load).await.unwrap();
         let page_id = tab["pageId"].as_str().unwrap().to_string();
         conn.close().await;
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
@@ -814,7 +1534,7 @@ Connection: close
 
         // leaving the allowed site is refused up front
         let mut conn = CdpConnection::connect(&ws).await.unwrap();
-        assert!(navigate(&mut conn, &origins, &page_id, "https://example.org/").await.is_err());
+        assert!(navigate(&mut conn, &origins, &page_id, "https://example.org/", WaitUntil::Load).await.is_err());
         conn.close().await;
     }
 
