@@ -298,7 +298,8 @@ async function runOnEnvironment(plan: RunPlan, envUuid: string, signal: AbortSig
                 const row: RpaRunLogEntry = {
                   stepId: event.stepId,
                   name: stepName,
-                  type: event.stepType,
+                  // Fork 修改：日志用编辑器里的步骤类型（navigate / input …），不用执行器内部名（goto / fill …）
+                  type: step?.type ?? event.stepType,
                   status: 'running',
                   attempt,
                   startedAt: Date.now(),
@@ -319,7 +320,8 @@ async function runOnEnvironment(plan: RunPlan, envUuid: string, signal: AbortSig
                 log.push({
                   stepId: event.stepId,
                   name: stepName,
-                  type: event.stepType,
+                  // Fork 修改：日志用编辑器里的步骤类型（navigate / input …），不用执行器内部名（goto / fill …）
+                  type: step?.type ?? event.stepType,
                   status: event.status,
                   attempt,
                   startedAt: Date.now(),
