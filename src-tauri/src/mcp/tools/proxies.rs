@@ -151,13 +151,10 @@ impl AsyncTool<McpServer> for ListProxiesTool {
             None
         };
 
+        let (page, page_size) = super::validate::pagination(param.page, param.page_size, 20)?;
         let response = service
             .bridge()
-            .list_proxies(LocalApiListProxiesRequest {
-                page: param.page.unwrap_or(1),
-                page_size: param.page_size.unwrap_or(20),
-                filters,
-            })
+            .list_proxies(LocalApiListProxiesRequest { page, page_size, filters })
             .await?;
 
         Ok(ListProxiesOutput {
@@ -216,13 +213,14 @@ impl AsyncTool<McpServer> for CreateProxyTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         validate_proxy_create(&param)?;
+        let proxy_type = super::validate::proxy_type(&param.proxy_type)?;
         let data = service
             .bridge()
             .create_proxy(&serde_json::json!({
                 "name": param.name.trim(),
                 "host": param.host.trim(),
                 "port": param.port,
-                "proxy_type": param.proxy_type.trim(),
+                "proxy_type": proxy_type,
                 "username": normalize_optional(param.username),
                 "password": normalize_optional(param.password),
                 "country": normalize_optional(param.country),
@@ -262,6 +260,15 @@ impl AsyncTool<McpServer> for UpdateProxyTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let proxy_uuid = require_proxy_uuid(&param.proxy_uuid)?;
+        if let Some(port) = param.port {
+            super::validate::port(port)?;
+        }
+        let proxy_type = match param.proxy_type.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(value) => Some(super::validate::proxy_type(value)?),
+            None => None,
+        };
+        // Fork 修改：不存在的代理报 PROXY_NOT_FOUND（之前静默成功）
+        service.bridge().get_proxy(&proxy_uuid).await?;
         service
             .bridge()
             .update_proxy(&serde_json::json!({
@@ -269,7 +276,7 @@ impl AsyncTool<McpServer> for UpdateProxyTool {
                 "name": param.name.as_deref().map(str::trim).filter(|v| !v.is_empty()),
                 "host": param.host.as_deref().map(str::trim).filter(|v| !v.is_empty()),
                 "port": param.port,
-                "proxy_type": param.proxy_type.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                "proxy_type": proxy_type,
                 "username": normalize_optional(param.username),
                 "password": normalize_optional(param.password),
                 "country": normalize_optional(param.country),
@@ -429,9 +436,7 @@ fn validate_proxy_create(param: &CreateProxyInput) -> Result<(), McpToolError> {
     if param.proxy_type.trim().is_empty() {
         return Err(McpToolError::invalid_params("proxy_type is required"));
     }
-    if param.port <= 0 {
-        return Err(McpToolError::invalid_params("port must be greater than 0"));
-    }
+    super::validate::port(param.port)?;
     Ok(())
 }
 

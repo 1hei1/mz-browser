@@ -119,15 +119,18 @@ impl AsyncTool<McpServer> for CreateTagTool {
         if param.name.trim().is_empty() {
             return Err(McpToolError::invalid_params("name is required"));
         }
-        if param.color.trim().is_empty() {
-            return Err(McpToolError::invalid_params("color is required"));
+        let color = super::validate::tag_color(&param.color)?;
+        // Fork 修改：标签名不能重复（大小写不敏感）
+        let existing = service.bridge().list_tags().await?;
+        if existing.iter().any(|tag| tag.name.trim().eq_ignore_ascii_case(param.name.trim())) {
+            return Err(McpToolError::coded("ALREADY_EXISTS", "A tag with this name already exists"));
         }
 
         let data = service
             .bridge()
             .create_tag(&serde_json::json!({
                 "name": param.name.trim(),
-                "color": param.color.trim(),
+                "color": color,
             }))
             .await?;
 
@@ -160,12 +163,27 @@ impl AsyncTool<McpServer> for UpdateTagTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let tag_uuid = require_tag_uuid(&param.tag_uuid)?;
+        let color = match param.color.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            Some(value) => Some(super::validate::tag_color(value)?),
+            None => None,
+        };
+        // Fork 修改：不存在的标签报 TAG_NOT_FOUND（之前静默成功）；改名不能和别的标签重名
+        let existing = service.bridge().list_tags().await?;
+        if !existing.iter().any(|tag| tag.uuid == tag_uuid) {
+            return Err(McpToolError::coded("TAG_NOT_FOUND", "Tag not found"));
+        }
+        let name = param.name.as_deref().map(str::trim).filter(|v| !v.is_empty());
+        if let Some(name) = name {
+            if existing.iter().any(|tag| tag.uuid != tag_uuid && tag.name.trim().eq_ignore_ascii_case(name)) {
+                return Err(McpToolError::coded("ALREADY_EXISTS", "A tag with this name already exists"));
+            }
+        }
         service
             .bridge()
             .update_tag(&serde_json::json!({
                 "uuid": tag_uuid.clone(),
-                "name": param.name.as_deref().map(str::trim).filter(|v| !v.is_empty()),
-                "color": param.color.as_deref().map(str::trim).filter(|v| !v.is_empty()),
+                "name": name,
+                "color": color,
             }))
             .await?;
 
@@ -198,6 +216,10 @@ impl AsyncTool<McpServer> for DeleteTagTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let tag_uuid = require_tag_uuid(&param.tag_uuid)?;
+        let existing = service.bridge().list_tags().await?;
+        if !existing.iter().any(|tag| tag.uuid == tag_uuid) {
+            return Err(McpToolError::coded("TAG_NOT_FOUND", "Tag not found"));
+        }
         service.bridge().delete_tag(&tag_uuid).await?;
 
         Ok(TagMutationOutput {

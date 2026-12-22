@@ -15,8 +15,9 @@ use serde_json::{Value, json};
 use super::agent::ReadOutput;
 use crate::mcp::{error::McpToolError, rpa_bridge, server::McpServer};
 
-const STEP_REFERENCE: &str = r#"Steps are an ordered tree: {"type","name"?,"enabled"?,"config":{...}}; condition has "then"/"else" arrays, loop has "body". Text fields accept {{variable}}; inside a loop {{loop.index}} and {{loop.total}}.
-Target element keys: selector, selectorBy (css|xpath|text|role|label|placeholder|testid, default css), timeout (ms).
+const STEP_REFERENCE: &str = r##"Steps are an ordered tree: {"type","name"?,"enabled"?,"config":{...}}; condition has "then"/"else" arrays, loop has "body". Text fields accept {{variable}}; inside a loop {{loop.index}} and {{loop.total}}.
+Target element ("target" below): either a nested object "target": {"selector", "selectorBy", "timeout"} or the same keys flat in config ("selector", "selectorBy", "timeout"); both are accepted. selectorBy: css|xpath|text|role|label|placeholder|testid (default css, xpath when the selector starts with / or (); timeout in ms (default 10000). Example: {"type":"click","config":{"target":{"selector":"#submit"}}}.
+A task needs at least one step. Run logs report each step with its own type (navigate, input, click, ...).
 navigate: url (http/https), newTab (default true), waitForLoad
 click: target, clickType (single|double|right)
 hover: target
@@ -33,7 +34,7 @@ loop: iterations
 extract: target, extractType (text|href; value|html|attribute need full page access), attribute, outputKey, extractAll (true returns every match of a css/xpath selector as a JSON array; default first match only)
 set_variable: variableName, variableValue
 script (needs full page access): script (JavaScript function body run in the page; return a value), outputKey
-upload (needs full page access): target, filePath"#;
+upload (needs full page access): target, filePath"##;
 
 /// Replaces secret values returned without full page access. It can never be written back.
 const HIDDEN_VALUE: &str = "[hidden]";
@@ -412,13 +413,14 @@ impl AsyncTool<McpServer> for StepReference {
 impl AsyncTool<McpServer> for ListTasks {
     async fn invoke(service: &McpServer, input: ListTasksInput) -> Result<ReadOutput, McpToolError> {
         service.require_manage().await?;
+        let (page, page_size) = super::validate::pagination(input.page, input.page_size, 20)?;
         ok(service
             .bridge()
             .dispatch_value(
                 "rpa/tasks",
                 json!({
-                    "page": input.page.unwrap_or(1).max(1),
-                    "page_size": input.page_size.unwrap_or(20).clamp(1, 100),
+                    "page": page,
+                    "page_size": page_size,
                     "filters": { "keyword": input.keyword, "status": input.status },
                 }),
             )
@@ -440,6 +442,13 @@ impl AsyncTool<McpServer> for GetTask {
 impl AsyncTool<McpServer> for CreateTask {
     async fn invoke(service: &McpServer, input: CreateTaskInput) -> Result<ReadOutput, McpToolError> {
         service.require_manage().await?;
+        // Fork 修改：空任务没有意义，直接拒绝
+        if input.steps.is_empty() {
+            return Err(McpToolError::invalid_params("steps must contain at least one step"));
+        }
+        if input.name.trim().is_empty() {
+            return Err(McpToolError::invalid_params("name is required"));
+        }
         enforce(service, &inspect(input.steps.iter().cloned()))?;
         let settings = input.settings.clone().unwrap_or(Value::Null);
         check_settings(&settings)?;
@@ -460,6 +469,9 @@ impl AsyncTool<McpServer> for CreateTask {
 impl AsyncTool<McpServer> for UpdateTask {
     async fn invoke(service: &McpServer, input: UpdateTaskInput) -> Result<ReadOutput, McpToolError> {
         service.require_manage().await?;
+        if input.steps.as_ref().is_some_and(Vec::is_empty) {
+            return Err(McpToolError::invalid_params("steps must contain at least one step"));
+        }
         if let Some(steps) = &input.steps {
             enforce(service, &inspect(steps.iter().cloned()))?;
             reject_hidden(&json!(steps))?;
@@ -516,6 +528,8 @@ impl AsyncTool<McpServer> for DuplicateTask {
 impl AsyncTool<McpServer> for DeleteTask {
     async fn invoke(service: &McpServer, input: TaskInput) -> Result<ReadOutput, McpToolError> {
         service.require_manage().await?;
+        // Fork 修改：不存在的任务报 RPA_TASK_NOT_FOUND（之前静默成功）
+        service.bridge().dispatch_value("rpa/tasks/detail", json!({ "uuid": input.task_uuid })).await?;
         ok(rpa_bridge::call("delete", json!({ "taskUuid": input.task_uuid })).await?)
     }
 }
@@ -543,6 +557,7 @@ impl AsyncTool<McpServer> for RunTask {
 impl AsyncTool<McpServer> for StopTask {
     async fn invoke(service: &McpServer, input: TaskInput) -> Result<ReadOutput, McpToolError> {
         service.require_manage().await?;
+        service.bridge().dispatch_value("rpa/tasks/detail", json!({ "uuid": input.task_uuid })).await?;
         ok(rpa_bridge::call("stop", json!({ "taskUuid": input.task_uuid })).await?)
     }
 }
@@ -565,6 +580,8 @@ impl AsyncTool<McpServer> for GetExecution {
 impl AsyncTool<McpServer> for ListRuns {
     async fn invoke(service: &McpServer, input: ListRunsInput) -> Result<ReadOutput, McpToolError> {
         service.require_manage().await?;
+        let (page, page_size) = super::validate::pagination(input.page, input.page_size, 20)?;
+        service.bridge().dispatch_value("rpa/tasks/detail", json!({ "uuid": input.task_uuid })).await?;
         let mut runs = service
             .bridge()
             .dispatch_value(
@@ -572,8 +589,8 @@ impl AsyncTool<McpServer> for ListRuns {
                 json!({
                     "task_uuid": input.task_uuid,
                     "status": input.status,
-                    "page": input.page.unwrap_or(1).max(1),
-                    "page_size": input.page_size.unwrap_or(20).clamp(1, 100),
+                    "page": page,
+                    "page_size": page_size,
                 }),
             )
             .await?;

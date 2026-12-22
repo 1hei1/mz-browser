@@ -66,6 +66,8 @@ pub struct EnvironmentSummary {
     pub name: String,
     pub description: Option<String>,
     pub status: String,
+    /// Fork 新增：运行状态 running / starting / stopping / stopped / error
+    pub runtime_status: String,
     pub last_opened_at: Option<String>,
     pub group: Option<GroupSummary>,
     pub proxy: Option<ProxySummary>,
@@ -99,6 +101,11 @@ pub struct TagSummary {
 pub struct EnvironmentActionOutput {
     pub env_uuid: String,
     pub success: bool,
+    /// Fork 新增：环境本来就在运行 / 已经停止（这次什么都没做）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub already: Option<bool>,
+    /// running / stopped
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -111,6 +118,11 @@ pub struct BatchEnvironmentActionItem {
     pub env_uuid: String,
     pub success: bool,
     pub error: Option<String>,
+    /// Fork 新增：错误码（ENV_NOT_FOUND 等）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub already: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -148,7 +160,7 @@ impl ToolBase for ListEnvironmentsTool {
     }
 
     fn description() -> Option<Cow<'static, str>> {
-        Some("List MZ指纹浏览器 environments with optional filters.".into())
+        Some("List MZ指纹浏览器 environments with optional filters. page starts at 1, page_size 1-200 (default 20). `status` is the stored resource state (ready = kernel files ready); `runtime_status` is running / starting / stopping / stopped / error.".into())
     }
 }
 
@@ -173,17 +185,18 @@ impl AsyncTool<McpServer> for ListEnvironmentsTool {
             None
         };
 
+        let (page, page_size) = super::validate::pagination(param.page, param.page_size, 20)?;
         let response = service
             .bridge()
-            .list_environments(LocalApiListEnvironmentsRequest {
-                page: param.page.unwrap_or(1),
-                page_size: param.page_size.unwrap_or(20),
-                filters,
-            })
+            .list_environments(LocalApiListEnvironmentsRequest { page, page_size, filters })
             .await?;
 
+        let mut items: Vec<EnvironmentSummary> = response.items.into_iter().map(map_environment_detail).collect();
+        for item in &mut items {
+            item.runtime_status = super::agent::runtime_status(service, &item.uuid).await.into();
+        }
         Ok(ListEnvironmentsOutput {
-            items: response.items.into_iter().map(map_environment_detail).collect(),
+            items,
             total: response.total,
             page: response.page,
             page_size: response.page_size,
@@ -216,7 +229,9 @@ impl AsyncTool<McpServer> for GetEnvironmentTool {
         }
 
         let detail = service.bridge().get_environment(param.env_uuid.trim()).await?;
-        Ok(map_environment_detail(detail))
+        let mut summary = map_environment_detail(detail);
+        summary.runtime_status = super::agent::runtime_status(service, &summary.uuid).await.into();
+        Ok(summary)
     }
 }
 
@@ -241,10 +256,23 @@ impl AsyncTool<McpServer> for StartEnvironmentTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let env_uuid = require_env_uuid(&param.env_uuid)?;
-        let result = service.bridge().start_environment(&env_uuid).await?;
+        // Fork 修改：幂等。已在运行直接成功；不存在报 ENV_NOT_FOUND
+        service.bridge().get_environment(&env_uuid).await?;
+        if super::agent::runtime_status(service, &env_uuid).await == "running" {
+            return Ok(EnvironmentActionOutput { env_uuid, success: true, already: Some(true), status: "running".into() });
+        }
+        let result = match service.bridge().start_environment(&env_uuid).await {
+            Ok(result) => result,
+            Err(error) if error.code() == "ENV_ALREADY_RUNNING" => {
+                return Ok(EnvironmentActionOutput { env_uuid, success: true, already: Some(true), status: "running".into() });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(EnvironmentActionOutput {
             env_uuid: result.env_uuid,
             success: result.success,
+            already: None,
+            status: "running".into(),
         })
     }
 }
@@ -270,10 +298,23 @@ impl AsyncTool<McpServer> for StopEnvironmentTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let env_uuid = require_env_uuid(&param.env_uuid)?;
-        let result = service.bridge().stop_environment(&env_uuid).await?;
+        // Fork 修改：幂等。已经停止直接成功；不存在报 ENV_NOT_FOUND
+        service.bridge().get_environment(&env_uuid).await?;
+        if super::agent::runtime_status(service, &env_uuid).await == "stopped" {
+            return Ok(EnvironmentActionOutput { env_uuid, success: true, already: Some(true), status: "stopped".into() });
+        }
+        let result = match service.bridge().stop_environment(&env_uuid).await {
+            Ok(result) => result,
+            Err(error) if error.code() == "ENV_NOT_RUNNING" => {
+                return Ok(EnvironmentActionOutput { env_uuid, success: true, already: Some(true), status: "stopped".into() });
+            }
+            Err(error) => return Err(error),
+        };
         Ok(EnvironmentActionOutput {
             env_uuid: result.env_uuid,
             success: result.success,
+            already: None,
+            status: "stopped".into(),
         })
     }
 }
@@ -299,14 +340,24 @@ impl AsyncTool<McpServer> for BatchStartEnvironmentsTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let env_uuids = require_env_uuids(param.env_uuids)?;
-        let items = service
-            .bridge()
-            .batch_start_environments(env_uuids)
-            .await?
-            .into_iter()
-            .map(map_batch_result)
-            .collect();
-
+        // Fork 修改：逐项返回结果。不存在的环境、已在运行的环境不再让整批报错
+        let mut items = Vec::new();
+        let mut to_start = Vec::new();
+        for env_uuid in env_uuids {
+            if let Err(error) = service.bridge().get_environment(&env_uuid).await {
+                items.push(batch_error(env_uuid, &error));
+            } else if super::agent::runtime_status(service, &env_uuid).await == "running" {
+                items.push(BatchEnvironmentActionItem { env_uuid, success: true, error: None, error_code: None, already: Some(true) });
+            } else {
+                to_start.push(env_uuid);
+            }
+        }
+        if !to_start.is_empty() {
+            match service.bridge().batch_start_environments(to_start.clone()).await {
+                Ok(results) => items.extend(results.into_iter().map(map_batch_result)),
+                Err(error) => items.extend(to_start.into_iter().map(|env_uuid| batch_error(env_uuid, &error))),
+            }
+        }
         Ok(BatchEnvironmentActionOutput { items })
     }
 }
@@ -332,14 +383,23 @@ impl AsyncTool<McpServer> for BatchStopEnvironmentsTool {
     ) -> Result<Self::Output, Self::Error> {
         service.require_manage().await?;
         let env_uuids = require_env_uuids(param.env_uuids)?;
-        let items = service
-            .bridge()
-            .batch_stop_environments(env_uuids)
-            .await?
-            .into_iter()
-            .map(map_batch_result)
-            .collect();
-
+        let mut items = Vec::new();
+        let mut to_stop = Vec::new();
+        for env_uuid in env_uuids {
+            if let Err(error) = service.bridge().get_environment(&env_uuid).await {
+                items.push(batch_error(env_uuid, &error));
+            } else if super::agent::runtime_status(service, &env_uuid).await == "stopped" {
+                items.push(BatchEnvironmentActionItem { env_uuid, success: true, error: None, error_code: None, already: Some(true) });
+            } else {
+                to_stop.push(env_uuid);
+            }
+        }
+        if !to_stop.is_empty() {
+            match service.bridge().batch_stop_environments(to_stop.clone()).await {
+                Ok(results) => items.extend(results.into_iter().map(map_batch_result)),
+                Err(error) => items.extend(to_stop.into_iter().map(|env_uuid| batch_error(env_uuid, &error))),
+            }
+        }
         Ok(BatchEnvironmentActionOutput { items })
     }
 }
@@ -367,10 +427,12 @@ impl AsyncTool<McpServer> for GetEnvironmentStatusTool {
         let env_uuid = require_env_uuid(&param.env_uuid)?;
         let status = service.bridge().get_environment_status(&env_uuid).await?;
 
+        // Fork 修改：从没启动过也报 stopped（之前是 null）
+        service.bridge().get_environment(&env_uuid).await?;
         Ok(EnvironmentStatusOutput {
             env_uuid,
             running: matches!(status, Some(EnvironmentStatus::Running)),
-            status: status.map(environment_status_to_string),
+            status: Some(status.map_or_else(|| "stopped".to_string(), environment_status_to_string)),
         })
     }
 }
@@ -418,6 +480,7 @@ fn map_environment_detail(
         name: detail.environment.name,
         description: detail.environment.description,
         status: detail.environment.status,
+        runtime_status: "stopped".into(),
         last_opened_at: detail.environment.last_opened_at,
         group: detail.group.map(map_group),
         proxy: detail.proxy.map(map_proxy),
@@ -452,11 +515,19 @@ fn map_tag(tag: LocalApiEnvironmentTag) -> TagSummary {
 }
 
 fn map_batch_result(result: BatchLaunchResult) -> BatchEnvironmentActionItem {
-    BatchEnvironmentActionItem {
-        env_uuid: result.env_uuid,
-        success: result.success,
-        error: result.error,
-    }
+    let (error_code, error) = match result.error {
+        Some(message) => {
+            let (code, text) = McpToolError::upstream(message).classify();
+            (Some(code), Some(text))
+        }
+        None => (None, None),
+    };
+    BatchEnvironmentActionItem { env_uuid: result.env_uuid, success: result.success, error, error_code, already: None }
+}
+
+fn batch_error(env_uuid: String, error: &McpToolError) -> BatchEnvironmentActionItem {
+    let (code, text) = error.classify();
+    BatchEnvironmentActionItem { env_uuid, success: false, error: Some(text), error_code: Some(code), already: None }
 }
 
 fn environment_status_to_string(status: EnvironmentStatus) -> String {
@@ -464,7 +535,8 @@ fn environment_status_to_string(status: EnvironmentStatus) -> String {
         EnvironmentStatus::Verifying => "verifying",
         EnvironmentStatus::Downloading => "downloading",
         EnvironmentStatus::Extracting => "extracting",
-        EnvironmentStatus::Ready => "ready",
+        // Fork 修改：运行时的 Ready 就是没在运行
+        EnvironmentStatus::Ready => "stopped",
         EnvironmentStatus::Initializing => "initializing",
         EnvironmentStatus::Starting => "starting",
         EnvironmentStatus::Running => "running",

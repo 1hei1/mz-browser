@@ -108,6 +108,7 @@ pub struct UpdateEnvironmentInput {
     pub description: Option<String>,
     pub icon: Option<String>,
     pub icon_color: Option<String>,
+    /// Omit to keep the current group; an empty string removes the environment from its group.
     pub group_uuid: Option<String>,
     pub config: Option<EnvironmentConfigInput>,
 }
@@ -401,9 +402,18 @@ environment_uuid_tool!(
     UpdateEnvironmentInput,
     EnvironmentMutationOutput,
     "mz_update_environment",
-    "Update a MZ指纹浏览器 environment.",
+    "Update a MZ指纹浏览器 environment. Only the fields you pass change (group_uuid omitted keeps the group; empty string removes it).",
     |service, param| {
         let env_uuid = require_env_uuid(&param.env_uuid)?;
+        // Fork 修改：业务层每次都按请求写分组，没传 group_uuid 时会把分组清空；这里补上当前分组
+        let current = service.bridge().get_environment(&env_uuid).await?;
+        let group_uuid = super::validate::patch_reference(param.group_uuid, current.group.map(|g| g.uuid));
+        if let Some(group) = &group_uuid {
+            let groups = service.bridge().list_groups().await?;
+            if !groups.items.iter().any(|g| &g.uuid == group) {
+                return Err(McpToolError::coded("GROUP_NOT_FOUND", "Group not found"));
+            }
+        }
         service
             .bridge()
             .update_environment(&serde_json::json!({
@@ -412,7 +422,7 @@ environment_uuid_tool!(
                 "description": normalize_optional(param.description),
                 "icon": normalize_optional(param.icon),
                 "icon_color": normalize_optional(param.icon_color),
-                "group_uuid": normalize_optional(param.group_uuid),
+                "group_uuid": group_uuid,
                 "config": param.config.map(map_environment_config),
             }))
             .await?;
@@ -462,12 +472,13 @@ environment_uuid_tool!(
     "mz_list_recycle_bin_environments",
     "List deleted MZ指纹浏览器 environments in the recycle bin.",
     |service, param| {
+        let (page, page_size) = super::validate::pagination(param.page, param.page_size, 20)?;
         let filters = list_environment_filters(param.keyword, param.group_uuid, param.tag_uuids);
         let response = service
             .bridge()
             .list_recycle_bin_environments(LocalApiListEnvironmentsRequest {
-                page: param.page.unwrap_or(1),
-                page_size: param.page_size.unwrap_or(20),
+                page,
+                page_size,
                 filters,
             })
             .await?;
@@ -727,15 +738,13 @@ environment_uuid_tool!(
     "Add a start URL to a MZ指纹浏览器 environment.",
     |service, param| {
         let env_uuid = require_env_uuid(&param.env_uuid)?;
-        if param.url.trim().is_empty() {
-            return Err(McpToolError::invalid_params("url is required"));
-        }
+        let url = super::validate::http_url(&param.url)?;
 
         let data = service
             .bridge()
             .add_environment_url(&serde_json::json!({
                 "environment_uuid": env_uuid.clone(),
-                "url": param.url.trim(),
+                "url": url,
                 "title": normalize_optional(param.title),
                 "sort_order": param.sort_order,
             }))
@@ -792,9 +801,11 @@ environment_uuid_tool!(
     EnvironmentIdentityInput,
     ListEnvironmentCookiesOutput,
     "mz_list_environment_cookies",
-    "List stored cookies for a MZ指纹浏览器 environment.",
+    "List stored cookies for a MZ指纹浏览器 environment. The environment must be MCP-authorized (cookies are session secrets).",
     |service, param| {
         let env_uuid = require_env_uuid(&param.env_uuid)?;
+        // Fork 修改：Cookie 能直接接管登录，和 CDP 地址一样只对授权环境开放
+        service.require_environment(&env_uuid).await?;
         let items = service.bridge().list_environment_cookies(&env_uuid).await?;
 
         Ok(ListEnvironmentCookiesOutput {

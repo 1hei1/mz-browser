@@ -176,8 +176,11 @@ impl LocalApiBridge {
             .map_err(|error| McpToolError::upstream(error.to_string()))
     }
 
+    /// Fork 修改：业务路由 groups/list 返回的是分组数组（不是 `{items}`），之前按对象解析，
+    /// 空库和有分组时都报解析错误。现在两种形状都认。
     pub async fn list_groups(&self) -> Result<LocalApiGroupListResponse, McpToolError> {
-        self.dispatch_business("groups/list", &json!({})).await
+        let value: serde_json::Value = self.dispatch_business("groups/list", &json!({})).await?;
+        parse_group_list(value)
     }
 
     pub async fn create_group<T: Serialize + ?Sized>(
@@ -618,10 +621,44 @@ impl LocalApiBridge {
     }
 }
 
+pub(crate) fn parse_group_list(value: serde_json::Value) -> Result<LocalApiGroupListResponse, McpToolError> {
+    let items = match value {
+        serde_json::Value::Null => serde_json::Value::Array(vec![]),
+        serde_json::Value::Array(items) => serde_json::Value::Array(items),
+        serde_json::Value::Object(mut map) => map.remove("items").unwrap_or(serde_json::Value::Array(vec![])),
+        _ => return Err(McpToolError::internal("Unexpected group list")),
+    };
+    let items = serde_json::from_value(items).map_err(|_| McpToolError::internal("Unexpected group list"))?;
+    Ok(LocalApiGroupListResponse { items })
+}
+
 fn map_proxy_error((status, message): (StatusCode, String)) -> McpToolError {
     if status.is_client_error() {
         McpToolError::invalid_params(message)
     } else {
         McpToolError::upstream(message)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn group_lists_parse_as_array_object_or_empty() {
+        assert!(parse_group_list(json!([])).unwrap().items.is_empty());
+        assert!(parse_group_list(serde_json::Value::Null).unwrap().items.is_empty());
+        // business 层 GroupDto 的真实形状（多出的字段忽略）
+        let dto = json!([{
+            "id": 1, "uuid": "8f0c7f9e-0000-4000-8000-000000000001", "name": "G1", "description": null,
+            "sort_order": 0, "environments_count": 2,
+            "created_at": "2026-12-22T00:00:00Z", "updated_at": "2026-12-22T00:00:00Z", "deleted_at": null
+        }]);
+        let list = parse_group_list(dto).unwrap();
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].name, "G1");
+        assert_eq!(list.items[0].environments_count, Some(2));
+        let wrapped = parse_group_list(json!({ "items": [{ "uuid": "u", "name": "n" }] })).unwrap();
+        assert_eq!(wrapped.items[0].uuid, "u");
     }
 }
