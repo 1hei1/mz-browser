@@ -40,6 +40,8 @@ const ALLOWED_KEYS: [(&str, &str, u32); 13] = [
 ];
 /// Page.navigate 要等到服务器返回（慢页面）
 const NAVIGATE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Fork 新增（NEW-04）：`wait: "none"` 最多等 Page.navigate 回复这么久（很快的下载 / 网络错误还能报出来）
+const NAVIGATE_NO_WAIT: Duration = Duration::from_millis(150);
 /// 导航提交后最多再等多久加载完
 const LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -136,8 +138,8 @@ fn require_authorized_url(url: &str, origins: &[String]) -> Result<(), McpToolEr
 struct Navigation {
     loaded: bool,
     http_auth_cancelled: bool,
-    /// Fork 新增：`wait: "none"` 时导航已经开始、还没收到服务器响应就返回了
-    pending: Option<String>,
+    /// Fork 新增：`wait: "none"` 时没等到服务器响应就返回了：(请求的地址, 导航前的页面状态)
+    pending: Option<(String, Value)>,
 }
 
 /// 等页面加载到指定阶段。返回是否等到了（超时不算失败，页面通常已能操作）。
@@ -168,6 +170,7 @@ async fn wait_loaded(
 /// （页面显示 Chromium 错误页，仍可读、可继续导航）。HTTP 基本认证会被取消，页面显示 401 内容。
 async fn navigate_session(
     conn: &mut CdpConnection,
+    origins: &[String],
     session: &str,
     target_id: &str,
     url: &str,
@@ -175,7 +178,7 @@ async fn navigate_session(
 ) -> Result<Navigation, McpToolError> {
     conn.clear_events(session);
     if wait == WaitUntil::Commit {
-        return navigate_without_waiting(conn, session, target_id, url).await;
+        return navigate_without_waiting(conn, origins, session, target_id, url).await;
     }
     conn.set_cancel_http_auth(true);
     let fetch = conn
@@ -221,49 +224,62 @@ async fn navigate_session(
     result
 }
 
-/// Fork 新增（NEW-04）：`wait: "none"` 不等服务器响应。导航一开始（Page.frameStartedNavigating /
-/// frameStartedLoading）就返回；服务器很快响应时照常处理下载和网络错误。
+/// Fork 新增（NEW-04）：`wait: "none"` 不等服务器响应。Page.navigate 要等响应头才回复，
+/// 所以只等它 [`NAVIGATE_NO_WAIT`]：等到了照常处理下载和网络错误；没等到就返回导航前的页面状态
+/// （地址、标题都还是旧的）加 `navigationPending` / `requestedUrl`，晚到的回复之后按过期回复丢弃。
 /// 这一档不拦截 HTTP 基本认证，也报不了之后才出现的下载 / 网络错误，结果用 tabs / snapshot 看。
 async fn navigate_without_waiting(
     conn: &mut CdpConnection,
+    origins: &[String],
     session: &str,
     target_id: &str,
     url: &str,
 ) -> Result<Navigation, McpToolError> {
-    let started = |e: &Value| {
-        matches!(
-            e.get("method").and_then(Value::as_str),
-            Some("Page.frameStartedNavigating" | "Page.frameStartedLoading")
-        )
-    };
-    match conn.send_until_event("Page.navigate", json!({ "url": url }), session, NAVIGATE_TIMEOUT, started).await? {
-        super::cdp::CommandOrEvent::Event(_) => {
-            Ok(Navigation { loaded: false, http_auth_cancelled: false, pending: Some(public_url(url)) })
-        }
-        super::cdp::CommandOrEvent::Reply(reply) => {
-            if reply.get("isDownload").and_then(Value::as_bool) == Some(true) {
-                return Err(McpToolError::coded(
-                    "DOWNLOAD_TRIGGERED",
-                    "The URL started a file download; the page did not change",
-                )
-                .with_details(json!({ "pageId": target_id })));
-            }
-            if let Some(error) = reply.get("errorText").and_then(Value::as_str).filter(|e| !e.is_empty()) {
-                return Err(McpToolError::coded(
-                    "NAVIGATION_FAILED",
-                    format!("{} (the tab shows the browser's error page; it can be read, navigated elsewhere or closed)", truncate(error, 100)),
-                )
-                .with_details(json!({ "pageId": target_id, "errorText": truncate(error, 100) })));
-            }
-            Ok(Navigation { loaded: false, http_auth_cancelled: false, pending: None })
-        }
+    let mut before = current_state(conn, origins, target_id, Some(session)).await?;
+    // 旧页面的提示（如空白页「不是普通网页」）对正在打开的新地址没意义
+    if let Some(state) = before.as_object_mut() {
+        state.remove("note");
     }
+    let Some(reply) = conn.send_briefly("Page.navigate", json!({ "url": url }), session, NAVIGATE_NO_WAIT).await? else {
+        return Ok(Navigation { loaded: false, http_auth_cancelled: false, pending: Some((public_url(url), before)) });
+    };
+    if reply.get("isDownload").and_then(Value::as_bool) == Some(true) {
+        return Err(McpToolError::coded(
+            "DOWNLOAD_TRIGGERED",
+            "The URL started a file download; the page did not change",
+        )
+        .with_details(json!({ "pageId": target_id })));
+    }
+    if let Some(error) = reply.get("errorText").and_then(Value::as_str).filter(|e| !e.is_empty()) {
+        return Err(McpToolError::coded(
+            "NAVIGATION_FAILED",
+            format!("{} (the tab shows the browser's error page; it can be read, navigated elsewhere or closed)", truncate(error, 100)),
+        )
+        .with_details(json!({ "pageId": target_id, "errorText": truncate(error, 100) })));
+    }
+    // 服务器很快就响应了：导航已提交，按新页面返回
+    Ok(Navigation { loaded: false, http_auth_cancelled: false, pending: None })
+}
+
+/// 导航后的结果：`wait: "none"` 没等到响应时用导航前的状态（旧地址 / 旧标题），否则读当前状态
+async fn finished_state(
+    conn: &mut CdpConnection,
+    origins: &[String],
+    target_id: &str,
+    session: &str,
+    navigation: &Navigation,
+) -> Result<Value, McpToolError> {
+    let state = match &navigation.pending {
+        Some((_, before)) => before.clone(),
+        None => current_state(conn, origins, target_id, Some(session)).await?,
+    };
+    Ok(navigation_state(state, navigation))
 }
 
 fn navigation_state(mut state: Value, navigation: &Navigation) -> Value {
     state["loaded"] = json!(navigation.loaded);
-    if let Some(requested) = &navigation.pending {
-        // 页面还是旧地址；服务器响应后才会换成新地址
+    if let Some((requested, _)) = &navigation.pending {
+        // `url` / `title` 还是旧页面的；服务器响应后才会换成新地址
         state["navigationPending"] = json!(true);
         state["requestedUrl"] = json!(requested);
     }
@@ -282,9 +298,8 @@ pub async fn navigate(
 ) -> Result<Value, McpToolError> {
     require_authorized_url(url, origins)?;
     let (page, session) = attach_authorized(conn, origins, page_id).await?;
-    let navigation = navigate_session(conn, &session, &page.target_id, url, wait).await?;
-    let state = current_state(conn, origins, &page.target_id, Some(&session)).await?;
-    Ok(navigation_state(state, &navigation))
+    let navigation = navigate_session(conn, origins, &session, &page.target_id, url, wait).await?;
+    finished_state(conn, origins, &page.target_id, &session, &navigation).await
 }
 
 /// Fork 修改：打开空白标签页再导航，和 mz_browser_navigate 一样等加载、报下载 / 网络错误。
@@ -303,11 +318,8 @@ pub async fn open_tab(
         .to_string();
     let session = attach(conn, &target_id).await?;
     conn.send("Page.enable", json!({}), Some(&session)).await?;
-    match navigate_session(conn, &session, &target_id, url, wait).await {
-        Ok(navigation) => {
-            let state = current_state(conn, origins, &target_id, Some(&session)).await?;
-            Ok(navigation_state(state, &navigation))
-        }
+    match navigate_session(conn, origins, &session, &target_id, url, wait).await {
+        Ok(navigation) => finished_state(conn, origins, &target_id, &session, &navigation).await,
         Err(error) => {
             // 下载：新开的空白页没用了，关掉（不是最后一个标签页时）
             if error.code() == "DOWNLOAD_TRIGGERED" && page_targets(conn).await.map(|p| p.len()).unwrap_or(0) > 1 {
@@ -1492,36 +1504,96 @@ mod tests {
         assert!(open_tab(&mut conn, &origins(), "https://evil.example/", WaitUntil::Load).await.is_err());
     }
 
-    /// Fork 新增（NEW-04）：服务器迟迟不响应时，`wait: "none"` 在导航开始后就返回
-    #[tokio::test]
-    async fn wait_none_returns_once_navigation_has_started() {
+    /// Fork 新增（NEW-04）：假内核，Page.navigate 的回复晚 `delay` 才发（模拟响应头很慢的服务器）
+    async fn slow_kernel(replies: Vec<(&'static str, Value)>, navigate_reply: Value, delay: Duration) -> CdpConnection {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let replies = page_replies();
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
             let mut ws = accept_async(stream).await.unwrap();
-            while let Some(Ok(Message::Text(text))) = ws.next().await {
-                let request: Value = serde_json::from_str(&text).unwrap();
-                let method = request["method"].as_str().unwrap().to_string();
-                if method == "Page.navigate" {
-                    // 只发「导航开始」事件，不回复（模拟响应头很慢的服务器）
-                    let event = json!({"method":"Page.frameStartedNavigating","sessionId":"S",
-                        "params":{"frameId":"F","url":request["params"]["url"],"loaderId":"L"}});
-                    let _ = ws.send(Message::text(event.to_string())).await;
-                    continue;
+            let mut late: Vec<(Value, tokio::time::Instant)> = Vec::new();
+            loop {
+                let next_due = late.iter().map(|(_, at)| *at).min();
+                tokio::select! {
+                    _ = async { tokio::time::sleep_until(next_due.unwrap()).await }, if next_due.is_some() => {
+                        let now = tokio::time::Instant::now();
+                        let (due, rest): (Vec<_>, Vec<_>) = late.drain(..).partition(|(_, at)| *at <= now);
+                        late = rest;
+                        for (id, _) in due {
+                            let reply = json!({"id": id, "result": navigate_reply});
+                            let _ = ws.send(Message::text(reply.to_string())).await;
+                        }
+                    }
+                    message = ws.next() => {
+                        let Some(Ok(Message::Text(text))) = message else { break };
+                        let request: Value = serde_json::from_str(&text).unwrap();
+                        let method = request["method"].as_str().unwrap().to_string();
+                        if method == "Page.navigate" {
+                            late.push((request["id"].clone(), tokio::time::Instant::now() + delay));
+                            continue;
+                        }
+                        let result = replies.iter().find(|(m, _)| *m == method).map(|(_, r)| r.clone()).unwrap_or_else(|| json!({}));
+                        let _ = ws.send(Message::text(json!({"id": request["id"], "result": result}).to_string())).await;
+                    }
                 }
-                let result = replies.iter().find(|(m, _)| *m == method).map(|(_, r)| r.clone()).unwrap_or_else(|| json!({}));
-                let _ = ws.send(Message::text(json!({"id": request["id"], "result": result}).to_string())).await;
             }
         });
-        let mut conn = CdpConnection::connect_validated(&format!("ws://127.0.0.1:{port}/devtools/browser/test")).await.unwrap();
+        CdpConnection::connect_validated(&format!("ws://127.0.0.1:{port}/devtools/browser/test")).await.unwrap()
+    }
+
+    /// Fork 新增（NEW-04）：服务器 2 秒才给响应头，`wait: "none"` 也立刻返回旧地址；晚到的回复不影响后续命令
+    #[tokio::test]
+    async fn wait_none_returns_before_the_server_answers() {
+        let mut conn = slow_kernel(page_replies(), json!({"frameId":"F","loaderId":"L"}), Duration::from_secs(2)).await;
         let started = std::time::Instant::now();
         let state = navigate(&mut conn, &origins(), "A", "https://example.com/slow", WaitUntil::Commit).await.unwrap();
-        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
         assert_eq!(state["loaded"], false);
         assert_eq!(state["navigationPending"], true);
         assert_eq!(state["requestedUrl"], "https://example.com/slow");
+        // `url` 是导航前的旧地址，不是请求的地址
+        assert_eq!(state["url"], "https://example.com/next?q=1");
+        // 等过期回复到达后，同一连接上的命令照常拿到自己的回复
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        let targets = conn.send("Target.getTargets", json!({}), None).await.unwrap();
+        assert!(targets["targetInfos"].is_array());
+        assert!(page_targets(&mut conn).await.is_ok());
+    }
+
+    /// Fork 新增（NEW-04）：新标签页 `wait: "none"`：立刻返回，`url` 还是 about:blank
+    #[tokio::test]
+    async fn open_tab_wait_none_returns_the_blank_tab() {
+        let mut replies = vec![
+            ("Target.createTarget", json!({"targetId":"N"})),
+            ("Target.getTargetInfo", json!({"targetInfo":{"targetId":"N","type":"page","title":"","url":"about:blank"}})),
+            ("Page.getFrameTree", json!({"frameTree":{"frame":{"url":"about:blank"}}})),
+        ];
+        replies.extend(page_replies());
+        let mut conn = slow_kernel(replies, json!({"frameId":"F","loaderId":"L"}), Duration::from_secs(3)).await;
+        let started = std::time::Instant::now();
+        let state = open_tab(&mut conn, &origins(), "https://example.com/slow", WaitUntil::Commit).await.unwrap();
+        assert!(started.elapsed() < Duration::from_millis(300), "{:?}", started.elapsed());
+        assert_eq!(state["pageId"], "N");
+        assert_eq!(state["url"], "about:blank");
+        assert_eq!(state["title"], "");
+        assert_eq!(state["navigationPending"], true);
+        assert_eq!(state["requestedUrl"], "https://example.com/slow");
+        assert!(state.get("note").is_none());
+    }
+
+    /// Fork 新增（NEW-04）：服务器很快失败时 `wait: "none"` 仍报 NAVIGATION_FAILED；晚到的失败回复会被忽略
+    #[tokio::test]
+    async fn wait_none_reports_fast_failures_and_ignores_late_ones() {
+        let failed = json!({"frameId":"F","loaderId":"L","errorText":"net::ERR_NAME_NOT_RESOLVED"});
+        let mut fast = slow_kernel(page_replies(), failed.clone(), Duration::from_millis(10)).await;
+        let error = navigate(&mut fast, &origins(), "A", "https://example.com/x", WaitUntil::Commit).await.unwrap_err();
+        assert_eq!(error.code(), "NAVIGATION_FAILED");
+        let mut slow = slow_kernel(page_replies(), failed, Duration::from_millis(400)).await;
+        let state = navigate(&mut slow, &origins(), "A", "https://example.com/x", WaitUntil::Commit).await.unwrap();
+        assert_eq!(state["navigationPending"], true);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let state = current_state(&mut slow, &origins(), "A", None).await.unwrap();
+        assert_eq!(state["ok"], true);
     }
 
     /// Needs a running kernel: `MZ_LIVE_CDP_WS=ws://127.0.0.1:<port>/devtools/browser/<id>

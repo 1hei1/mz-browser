@@ -420,12 +420,6 @@ pub fn outline(
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-/// Fork 新增：[`CdpConnection::send_until_event`] 的结果
-pub enum CommandOrEvent {
-    Reply(Value),
-    Event(Value),
-}
-
 /// One short-lived browser-level CDP connection. Requests are strictly sequential.
 pub struct CdpConnection {
     socket: Socket,
@@ -652,16 +646,16 @@ impl CdpConnection {
             .map_err(|_| McpToolError::upstream(format!("{}: {method_name}", code::COMMAND_TIMEOUT)))?
     }
 
-    /// Fork 新增：发命令，等它的回复或 `pick` 选中的事件，先到哪个返回哪个（`wait: "none"` 的导航用：
-    /// 导航开始了就返回，不等服务器响应）。回复晚到时按过期回复忽略。
-    pub async fn send_until_event(
+    /// Fork 新增（NEW-04）：发命令，最多等 `limit` 看回复；没等到返回 `Ok(None)`，不算失败。
+    /// `wait: "none"` 的导航用：Page.navigate 要等服务器响应头才回复，这里不等。
+    /// 晚到的回复由之后的命令 / 等事件按过期回复丢弃（id 不匹配），连接照常可用。
+    pub async fn send_briefly(
         &mut self,
         method: &str,
         params: Value,
         session_id: &str,
         limit: Duration,
-        pick: impl Fn(&Value) -> bool,
-    ) -> Result<CommandOrEvent, McpToolError> {
+    ) -> Result<Option<Value>, McpToolError> {
         let id = self.next_id;
         self.next_id += 1;
         let message = json!({ "id": id, "method": method, "params": params, "sessionId": session_id });
@@ -677,23 +671,18 @@ impl CdpConnection {
                     Some(reply) if reply == id => {
                         return match value.get("error") {
                             Some(error) => Err(command_error(&method_name, error)),
-                            None => Ok(CommandOrEvent::Reply(value.get("result").cloned().unwrap_or(Value::Null))),
+                            None => Ok(value.get("result").cloned().unwrap_or(Value::Null)),
                         };
                     }
                     Some(_) => {}
-                    None => {
-                        let hit = value.get("sessionId").and_then(Value::as_str) == Some(session_id) && pick(&value);
-                        self.on_event(value.clone()).await?;
-                        if hit {
-                            return Ok(CommandOrEvent::Event(value));
-                        }
-                    }
+                    None => self.on_event(value).await?,
                 }
             }
         };
-        tokio::time::timeout(limit, wait)
-            .await
-            .map_err(|_| McpToolError::upstream(format!("{}: {method_name}", code::COMMAND_TIMEOUT)))?
+        match tokio::time::timeout(limit, wait).await {
+            Ok(reply) => reply.map(Some),
+            Err(_) => Ok(None),
+        }
     }
 
     async fn next_message(&mut self) -> Result<Value, McpToolError> {
